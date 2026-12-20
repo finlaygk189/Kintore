@@ -1,0 +1,35 @@
+# 筋トレ Kintore
+
+A free, private gym tracker in the style of Hevy, with everything Hevy charges Pro for and no limits. It runs on my own server over Tailscale, next to [Yotei](https://github.com/finlaygk189/Yotei) and Sekai.
+
+- **Routines.** As many as you like, with target sets and reps. It starts with my four-day split (Chest & biceps, Legs, Back & triceps, Shoulders & core), and "Up next" follows on from the last one done.
+- **Logging.** Last time's numbers sit next to each set; tap them to copy them in. Empty boxes take last time's numbers when you tick a set. Sets can be warm-up, drop or failure. Exercises can be weight, bodyweight, assisted, timed or distance. Works on any device: the workout in progress is saved on the phone and on the server.
+- **Rest timer.** It starts when you tick a set, you can set it per exercise, and it has −15/+15 and skip. It beeps when rest is over, and it stays right even if the phone locks.
+- **Plate maths.** Shows what goes on each side of the bar, using the plates your gym has.
+- **Records.** Heaviest weight, estimated 1RM, best set, most reps, longest and farthest. You see them when you finish a workout, plus the best weight for each rep count.
+- **Graphs.** Unlimited history: 1RM, heaviest, volume and reps over 3 months, a year or all time. Also workouts a week and a week streak.
+- **Body.** Weight, body fat and tape measurements with graphs. Progress photos too: they're shrunk, location data is removed, they're kept on the server behind the login, and you can compare two side by side.
+- **Hevy import.** In Hevy, export your workouts as CSV and pick the file in Settings. Running it again only adds new workouts. You can export everything back out in the same format.
+- **Yotei.** Finishing a workout ticks that day's gym session in Yotei, named after the routine, so the split carries on correctly. Yotei's gym sessions get a "Start in Kintore" button.
+
+## Running it
+
+On the server (Yotei already set up at `~/Yotei`):
+
+```bash
+cd ~ && git clone https://github.com/finlaygk189/Kintore.git
+cd Kintore && bash deploy/setup.sh
+```
+
+It uses Yotei's password, links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5060. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update (and its Update now button) keeps it up to date.
+
+On a PC, for trying things out:
+
+```bash
+cd backend
+python -m venv .venv && .venv\Scripts\activate   # Windows (source .venv/bin/activate elsewhere)
+pip install -r requirements.txt
+flask seed && flask run    # http://localhost:5060
+```
+
+Flask + SQLite back end, plain JavaScript front end with no build step. Your data (`kintore.db`, `photos/`) and `.env` never go into git.

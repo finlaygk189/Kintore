@@ -1,0 +1,1102 @@
+'use strict';
+// Kintore: gym tracker. Vanilla JS, no build step. Everything is built with h() (no innerHTML).
+
+// ---------- Helpers ----------
+
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'value') el.value = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+
+// replaceChildren() turns null into the text "null" and arrays into "[object]", so tidy the list first.
+function fill(el, ...kids) {
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
+  return el;
+}
+
+const SVGNS = 'http://www.w3.org/2000/svg';
+function s(tag, attrs = {}, ...kids) {
+  const el = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) el.setAttribute(k, v);
+  for (const kid of kids.flat()) if (kid != null) el.append(kid);
+  return el;
+}
+function icon(paths) {
+  return s('svg', { class: 'i', viewBox: '0 0 24 24' }, ...paths.map((d) => s('path', { d })));
+}
+const ICONS = {
+  more: ['M5 12h.01M12 12h.01M19 12h.01'],
+  tick: ['M5 12l5 5 9-10'],
+  plus: ['M12 5v14M5 12h14'],
+  plate: ['M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6'],
+  edit: ['M4 20h4L19 9l-4-4L4 16v4z'],
+};
+
+class ApiError extends Error {}
+async function api(path, opts = {}) {
+  const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
+  if (opts.form) init.body = opts.form;
+  else if (opts.body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(path, init);
+  if (res.status === 401) { location.href = '/login'; throw new ApiError('Please log in'); }
+  if (res.status === 204) return null;
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError((data && data.error) || `Something went wrong (${res.status})`);
+  return data;
+}
+
+let toastTimer;
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+}
+async function run(fn, done) {
+  try { const r = await fn(); if (done) toast(done); return r; } catch (e) { toast(e.message); return undefined; }
+}
+
+const sheet = document.getElementById('sheet');
+let sheetOnClose = null;
+function openSheet(title, ...content) {
+  document.getElementById('sheet-title').textContent = title;
+  fill(document.getElementById('sheet-body'), ...content.flat().filter((c) => c != null && c !== false));
+  if (!sheet.open) sheet.showModal();
+  document.getElementById('sheet-body').scrollTop = 0;
+}
+function closeSheet() { if (sheet.open) sheet.close(); }
+sheet.addEventListener('close', () => { const f = sheetOnClose; sheetOnClose = null; if (f) f(); });
+document.getElementById('sheet-close').addEventListener('click', closeSheet);
+sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });
+
+function field(label, input) {
+  const id = `f-${Math.random().toString(36).slice(2, 8)}`;
+  input.id = id;
+  return h('div', { class: 'field' }, h('label', { for: id }, label), input);
+}
+function select(options, value) {
+  const el = h('select', {}, options.map((o) => (Array.isArray(o) ? h('option', { value: o[0] }, o[1]) : h('option', { value: o }, o))));
+  el.value = value;
+  return el;
+}
+
+const kg = (v) => (v == null || v === '' ? '' : `${+(+v).toFixed(2)}`);
+function dur(sec) {
+  if (sec == null) return '';
+  const m = Math.floor(sec / 60), r = Math.round(sec % 60);
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}:${String(r).padStart(2, '0')}`;
+}
+function mins(m) { return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; }
+function parseDur(text) {
+  if (text == null || text === '') return null;
+  const t = String(text).trim();
+  if (t.includes(':')) { const [a, b] = t.split(':'); return (+a || 0) * 60 + (+b || 0); }
+  return Math.round(+t) || null;
+}
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function niceDate(iso) {
+  const d = new Date(`${iso.slice(0, 10)}T12:00:00`);
+  return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}${d.getFullYear() !== new Date().getFullYear() ? ` ${d.getFullYear()}` : ''}`;
+}
+function localISO(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function setText(s0) {
+  // How a set reads: "80 kg × 8", "12 reps", "1:00", "5 km in 25:00"
+  const parts = [];
+  if (s0.weight_kg) parts.push(`${kg(s0.weight_kg)} kg`);
+  if (s0.reps) parts.push(s0.weight_kg ? `× ${s0.reps}` : `${s0.reps} reps`);
+  if (s0.distance_km) parts.push(`${kg(s0.distance_km)} km`);
+  if (s0.duration_sec) parts.push(s0.distance_km ? `in ${dur(s0.duration_sec)}` : dur(s0.duration_sec));
+  return parts.join(' ') || '—';
+}
+const initials = (name) => name.replace(/\(.*\)/, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
+
+// ---------- State ----------
+
+const state = {
+  tab: 'train',
+  settings: { bar_kg: '20', plates: '25,20,15,10,5,2.5,1.25', default_rest: '90' },
+  exercises: [], muscles: [], equipment: [],
+  routines: [],
+  draft: null,
+  history: [], historyTotal: 0,
+  exFilter: { q: '', muscle: 'All' },
+};
+const view = document.getElementById('view');
+
+function setTab(tab) {
+  state.tab = tab;
+  for (const b of document.querySelectorAll('.tabbar button')) {
+    if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
+  document.getElementById('title').textContent = { train: state.draft ? (state.draft.editing_id ? 'Edit workout' : 'Workout') : 'Train', history: 'History', exercises: 'Exercises', body: 'Body' }[tab];
+  window.scrollTo(0, 0);
+  render();
+}
+for (const b of document.querySelectorAll('.tabbar button')) b.addEventListener('click', () => setTab(b.dataset.tab));
+
+function render() {
+  if (state.tab === 'train') return state.draft ? renderLogger() : renderTrain();
+  if (state.tab === 'history') return renderHistory();
+  if (state.tab === 'exercises') return renderExercises();
+  if (state.tab === 'body') return renderBody();
+  return undefined;
+}
+
+async function loadExercises() {
+  const d = await api('/api/exercises');
+  state.exercises = d.exercises; state.muscles = d.muscles; state.equipment = d.equipment;
+}
+const exById = (id) => state.exercises.find((e) => e.id === id);
+
+// ---------- Train: routines and starting a workout ----------
+
+function nextRoutine() {
+  // From Yotei (?start=Legs) first, otherwise the routine after the one done most recently.
+  const want = new URLSearchParams(location.search).get('start');
+  if (want) {
+    const r = state.routines.find((x) => x.name.toLowerCase() === want.toLowerCase());
+    if (r) return r;
+  }
+  const done = state.routines.filter((r) => r.last_done).sort((a, b) => b.last_done.localeCompare(a.last_done));
+  if (!done.length) return state.routines[0];
+  const i = state.routines.indexOf(done[0]);
+  return state.routines[(i + 1) % state.routines.length];
+}
+
+function barChart(values, labels, opts = {}) {
+  const W = 320, H = opts.height || 110, pad = 18;
+  const max = Math.max(1, ...values);
+  const bw = (W - 8) / values.length;
+  const svg = s('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': opts.label || 'Chart' });
+  values.forEach((v, i) => {
+    const bh = Math.max(3, (v / max) * (H - pad - 14));
+    svg.append(s('rect', { class: `barr${v ? '' : ' zero'}`, x: 4 + i * bw + 3, y: H - pad - bh, width: bw - 6, height: bh, rx: 4 }));
+    if (v && opts.showValues) svg.append(s('text', { class: 'lbl', x: 4 + i * bw + bw / 2, y: H - pad - bh - 4, 'text-anchor': 'middle' }, String(v)));
+    if (labels[i]) svg.append(s('text', { class: 'lbl', x: 4 + i * bw + bw / 2, y: H - 4, 'text-anchor': 'middle' }, labels[i]));
+  });
+  return svg;
+}
+
+async function renderTrain() {
+  let st = null;
+  try {
+    [state.routines, st] = await Promise.all([api('/api/routines'), api('/api/stats')]);
+  } catch (e) { fill(view, h('p', { class: 'empty' }, e.message)); return; }
+  if (state.tab !== 'train' || state.draft) return;
+  const nxt = nextRoutine();
+  const thisWeek = st.weeks[st.weeks.length - 1];
+  const parts = [];
+  if (nxt) {
+    parts.push(h('div', { class: 'next-card' },
+      h('div', { class: 'k' }, new URLSearchParams(location.search).get('start') ? 'From Yotei' : 'Up next'),
+      h('h2', {}, nxt.name),
+      h('p', {}, nxt.exercises.map((e) => e.name.replace(/ \(.*\)/, '')).join(' · ') || 'No exercises yet'),
+      h('button', { class: 'go', onclick: () => startRoutine(nxt) }, `Start ${nxt.name}`)));
+  }
+  parts.push(h('button', { class: 'secondary', style: 'margin-top:10px', onclick: () => startEmpty() }, 'Start an empty workout'));
+
+  parts.push(h('div', { class: 'section-title' }, 'This week'),
+    h('div', { class: 'stats-row' },
+      h('div', { class: 'stat' }, h('div', { class: 'k' }, 'Workouts'), h('div', { class: 'v' }, String(thisWeek.workouts))),
+      h('div', { class: 'stat' }, h('div', { class: 'k' }, 'Volume'), h('div', { class: 'v' }, `${(thisWeek.volume_kg / 1000).toFixed(1)}t`)),
+      h('div', { class: 'stat' }, h('div', { class: 'k' }, 'Week streak'), h('div', { class: 'v' }, String(st.week_streak)))),
+    h('div', { class: 'card', style: 'margin-top:8px' },
+      h('div', { class: 'small muted', style: 'margin-bottom:4px' }, 'Workouts a week, last 12 weeks'),
+      barChart(st.weeks.map((w) => w.workouts), st.weeks.map((w, i) => (i % 3 === 0 ? `${+w.week.slice(8)} ${MONTHS[+w.week.slice(5, 7) - 1]}` : '')), { showValues: true, label: 'Workouts per week' })));
+
+  parts.push(h('div', { class: 'row between', style: 'margin:22px 2px 8px' },
+    h('div', { class: 'section-title', style: 'margin:0' }, 'Routines'),
+    h('button', { class: 'link', onclick: () => editRoutine(null) }, '+ New routine')));
+  if (!state.routines.length) parts.push(h('p', { class: 'empty' }, 'No routines yet.'));
+  for (const r of state.routines) {
+    parts.push(h('div', { class: 'routine', style: 'margin-bottom:8px' },
+      h('div', { class: 'row between' }, h('h3', {}, r.name), r.last_done ? h('span', { class: 'small muted' }, niceDate(r.last_done)) : null),
+      h('p', {}, r.exercises.map((e) => `${e.sets} × ${e.name.replace(/ \(.*\)/, '')}`).join(', ') || 'Empty'),
+      h('div', { class: 'actions' },
+        h('button', { class: 'primary', onclick: () => startRoutine(r) }, 'Start'),
+        h('button', { class: 'icon-btn', 'aria-label': `Edit ${r.name}`, onclick: () => editRoutine(r) }, icon(ICONS.edit)))));
+  }
+  fill(view, ...parts);
+}
+
+async function startRoutine(r) {
+  if (state.draft && !confirm('You have a workout going. Throw it away and start this one?')) return;
+  const d = await run(() => api(`/api/routines/${r.id}/start`, { method: 'POST' }));
+  if (!d) return;
+  history.replaceState(null, '', '/');
+  setDraft(d);
+  setTab('train');
+}
+function startEmpty() {
+  setDraft({ title: emptyTitle(), routine_id: null, started_at: localISO(), notes: '', exercises: [] });
+  setTab('train');
+  pickExercises((ids) => addExercisesToDraft(ids));
+}
+function emptyTitle() {
+  const hr = new Date().getHours();
+  return hr < 12 ? 'Morning workout' : hr < 17 ? 'Afternoon workout' : 'Evening workout';
+}
+
+// ---------- Routine editor ----------
+
+function editRoutine(r) {
+  const work = { id: r ? r.id : null, name: r ? r.name : '', notes: r ? r.notes || '' : '',
+    exercises: r ? r.exercises.map((e) => ({ exercise_id: e.exercise_id, name: e.name, sets: e.sets, reps: e.reps || '', rest_sec: e.rest_sec })) : [] };
+  showRoutineEditor(work);
+}
+function showRoutineEditor(work) {
+  const name = h('input', { type: 'text', value: work.name, placeholder: 'e.g. Push day', maxlength: 60 });
+  name.addEventListener('input', () => { work.name = name.value; });
+  const list = h('div', { class: 'stack' });
+  const draw = () => {
+    fill(list, ...work.exercises.map((e, i) => {
+      const sets = h('input', { class: 'num', type: 'number', inputmode: 'numeric', min: 1, max: 20, value: e.sets, 'aria-label': 'Sets' });
+      sets.addEventListener('input', () => { e.sets = +sets.value || 1; });
+      const reps = h('input', { class: 'num', type: 'text', value: e.reps, placeholder: '8-12', 'aria-label': 'Target reps', style: 'width:72px' });
+      reps.addEventListener('input', () => { e.reps = reps.value; });
+      return h('div', { class: 'card', style: 'padding:10px 12px' },
+        h('div', { class: 'row between' }, h('b', {}, e.name),
+          h('div', { class: 'row', style: 'gap:2px' },
+            h('button', { class: 'link', 'aria-label': 'Move up', disabled: i === 0, onclick: () => { work.exercises.splice(i - 1, 0, work.exercises.splice(i, 1)[0]); draw(); } }, '↑'),
+            h('button', { class: 'link', 'aria-label': 'Move down', disabled: i === work.exercises.length - 1, onclick: () => { work.exercises.splice(i + 1, 0, work.exercises.splice(i, 1)[0]); draw(); } }, '↓'),
+            h('button', { class: 'link', style: 'color:var(--danger)', onclick: () => { work.exercises.splice(i, 1); draw(); } }, 'Remove'))),
+        h('div', { class: 'row', style: 'margin-top:6px' }, h('span', { class: 'small muted' }, 'Sets'), sets, h('span', { class: 'small muted' }, 'Reps'), reps));
+    }));
+    if (!work.exercises.length) list.append(h('p', { class: 'empty' }, 'No exercises yet.'));
+  };
+  draw();
+  openSheet(work.id ? 'Edit routine' : 'New routine',
+    field('Name', name), list,
+    h('button', { class: 'secondary', onclick: () => pickExercises((ids) => {
+      for (const id of ids) { const e = exById(id); work.exercises.push({ exercise_id: id, name: e.name, sets: 3, reps: '', rest_sec: null }); }
+      showRoutineEditor(work);
+    }, () => showRoutineEditor(work)) }, '+ Add exercises'),
+    h('button', { class: 'primary', onclick: async () => {
+      if (!work.name.trim()) { toast('Give it a name first.'); return; }
+      const payload = { name: work.name, exercises: work.exercises };
+      const ok = await run(() => api(work.id ? `/api/routines/${work.id}` : '/api/routines', { method: work.id ? 'PUT' : 'POST', body: payload }), 'Routine saved.');
+      if (ok) { closeSheet(); render(); }
+    } }, 'Save routine'),
+    work.id ? h('button', { class: 'danger', onclick: async () => {
+      if (!confirm(`Delete the routine "${work.name}"? Past workouts stay.`)) return;
+      if (await run(() => api(`/api/routines/${work.id}`, { method: 'DELETE' }), 'Routine deleted.') !== undefined) { closeSheet(); render(); }
+    } }, 'Delete routine') : null);
+}
+
+// ---------- Exercise picker ----------
+
+function pickExercises(onDone, onCancel, already = []) {
+  const picked = new Set(already);
+  const q = h('input', { class: 'search', type: 'search', placeholder: 'Search exercises', 'aria-label': 'Search exercises' });
+  let muscle = 'All';
+  const chips = h('div', { class: 'chips' });
+  const list = h('div', { class: 'ex-list' });
+  const addBtn = h('button', { class: 'primary', disabled: !picked.size, onclick: () => { const ids = [...picked]; sheetOnClose = null; closeSheet(); onDone(ids); } }, 'Add');
+  const drawChips = () => fill(chips, ...['All', ...state.muscles].map((m) => h('button', { class: 'chip', 'aria-pressed': String(m === muscle), onclick: () => { muscle = m; drawChips(); draw(); } }, m)));
+  const draw = () => {
+    const term = q.value.trim().toLowerCase();
+    const found = state.exercises.filter((e) => (muscle === 'All' || e.muscle === muscle) && (!term || e.name.toLowerCase().includes(term)))
+      .sort((a, b) => (b.times > 0) - (a.times > 0) || a.name.localeCompare(b.name));
+    fill(list, ...found.slice(0, 150).map((e) => {
+      const cb = h('input', { type: 'checkbox', 'aria-label': e.name });
+      cb.checked = picked.has(e.id);
+      const row = h('label', { class: `ex-row${picked.has(e.id) ? ' picked' : ''}` },
+        h('span', { class: 'ico' }, initials(e.name)),
+        h('span', { class: 'txt' }, h('div', { class: 'name' }, e.name), h('div', { class: 'sub' }, `${e.muscle} · ${e.equipment}${e.times ? ` · done ${e.times}×` : ''}`)), cb);
+      cb.addEventListener('change', () => {
+        if (cb.checked) picked.add(e.id); else picked.delete(e.id);
+        row.classList.toggle('picked', cb.checked);
+        addBtn.disabled = !picked.size;
+        addBtn.textContent = picked.size ? `Add ${picked.size} exercise${picked.size > 1 ? 's' : ''}` : 'Add';
+      });
+      return row;
+    }));
+    if (!found.length) list.append(h('div', { class: 'empty' }, 'Nothing matches. Make it below.'));
+  };
+  q.addEventListener('input', draw);
+  drawChips(); draw();
+  if (picked.size) addBtn.textContent = `Add ${picked.size} exercise${picked.size > 1 ? 's' : ''}`;
+  sheetOnClose = onCancel || null;
+  openSheet('Add exercises', q, chips, list,
+    h('button', { class: 'link', onclick: () => { sheetOnClose = null; newExercise((e) => pickExercises(onDone, onCancel, [...picked, e.id]), q.value); } }, '+ Make a new exercise'),
+    h('div', { style: 'position:sticky;bottom:0;padding:8px 0;background:var(--bg)' }, addBtn));
+  setTimeout(() => q.focus(), 50);
+}
+
+function exerciseForm(e = {}) {
+  const name = h('input', { type: 'text', value: e.name || '', maxlength: 80 });
+  const muscle = select(state.muscles, e.muscle || 'Chest');
+  const equipment = select(state.equipment, e.equipment || 'Barbell');
+  const kind = select([['weight', 'Weight and reps'], ['bodyweight', 'Bodyweight reps (+ optional weight)'], ['assisted', 'Assisted (kg of help)'], ['duration', 'Time'], ['distance', 'Distance and time']], e.kind || 'weight');
+  const rest = h('input', { type: 'number', inputmode: 'numeric', min: 0, max: 900, value: e.rest_sec ?? state.settings.default_rest });
+  const values = () => ({ name: name.value, muscle: muscle.value, equipment: equipment.value, kind: kind.value, rest_sec: rest.value });
+  return { els: [field('Name', name), h('div', { class: 'grid2' }, field('Muscle', muscle), field('Equipment', equipment)), field('Logged as', kind), field('Rest timer (seconds)', rest)], values, name };
+}
+function newExercise(onMade, prefill = '') {
+  const f = exerciseForm({ name: prefill });
+  openSheet('New exercise', ...f.els,
+    h('button', { class: 'primary', onclick: async () => {
+      const e = await run(() => api('/api/exercises', { method: 'POST', body: f.values() }), 'Exercise added.');
+      if (!e) return;
+      await loadExercises();
+      onMade(e);
+    } }, 'Add exercise'));
+}
+
+// ---------- The workout in progress ----------
+
+const SET_LABEL = { warmup: 'W', drop: 'D', failure: 'F' };
+const REST_CHOICES = [0, 30, 45, 60, 75, 90, 120, 150, 180, 240, 300];
+let saveTimer = null;
+
+function setDraft(d) {
+  state.draft = d;
+  persist(true);
+}
+function persist(now = false) {
+  const d = state.draft;
+  try {
+    if (d) localStorage.setItem('kintore:draft', JSON.stringify({ ...d, saved_at: Date.now() }));
+    else localStorage.removeItem('kintore:draft');
+  } catch { /* storage full or blocked */ }
+  clearTimeout(saveTimer);
+  if (!d) return;
+  saveTimer = setTimeout(() => api('/api/draft', { method: 'PUT', body: { ...d, saved_at: Date.now() } }).catch(() => {}), now ? 0 : 1500);
+}
+async function clearDraft() {
+  state.draft = null;
+  stopTimer();
+  try { localStorage.removeItem('kintore:draft'); } catch { /* */ }
+  clearTimeout(saveTimer);
+  await api('/api/draft', { method: 'DELETE' }).catch(() => {});
+}
+
+async function addExercisesToDraft(ids) {
+  if (!ids.length) return;
+  let prev = {};
+  try { prev = await api(`/api/previous?ids=${ids.join(',')}`); } catch { /* no history, fine */ }
+  for (const id of ids) {
+    const e = exById(id);
+    const p = prev[id] || [];
+    state.draft.exercises.push({
+      exercise_id: id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: e.rest_sec, target_reps: null, notes: '',
+      previous: p,
+      sets: Array.from({ length: p.length || 3 }, (_, i) => blankSet(p[i] ? p[i].set_type : 'normal')),
+    });
+  }
+  persist();
+  render();
+}
+function blankSet(type = 'normal') {
+  return { set_type: type, weight_kg: null, reps: null, rpe: null, distance_km: null, duration_sec: null, done: false };
+}
+
+function liveTotals(d) {
+  let vol = 0, sets = 0;
+  for (const e of d.exercises) for (const x of e.sets) {
+    if (!x.done) continue;
+    if (x.set_type !== 'warmup') sets++;
+    if (e.kind === 'weight' && x.set_type !== 'warmup') vol += (+x.weight_kg || 0) * (+x.reps || 0);
+  }
+  return { vol: Math.round(vol), sets };
+}
+
+let clockTimer = null;
+function renderLogger() {
+  const d = state.draft;
+  document.getElementById('title').textContent = d.editing_id ? 'Edit workout' : 'Workout';
+  const title = h('input', { class: 'title-input', value: d.title, 'aria-label': 'Workout name', maxlength: 60 });
+  title.addEventListener('input', () => { d.title = title.value; persist(); });
+  const clock = h('div', { class: 'v' }, '0:00');
+  const volEl = h('div', { class: 'v' }, '0 kg');
+  const setsEl = h('div', { class: 'v' }, '0');
+  const updateTotals = () => { const t = liveTotals(d); volEl.textContent = `${t.vol.toLocaleString()} kg`; setsEl.textContent = String(t.sets); };
+  const tickClock = () => {
+    const start = new Date(d.started_at);
+    clock.textContent = d.editing_id ? mins(d.duration_min || 0) : dur(Math.max(0, (Date.now() - start) / 1000));
+  };
+  clearInterval(clockTimer);
+  if (!d.editing_id) clockTimer = setInterval(() => (document.body.contains(clock) ? tickClock() : clearInterval(clockTimer)), 1000);
+  tickClock(); updateTotals();
+
+  const head = h('div', { class: 'live-head' },
+    h('div', { class: 'm' }, h('div', { class: 'k' }, 'Time'), clock),
+    h('div', { class: 'm' }, h('div', { class: 'k' }, 'Volume'), volEl),
+    h('div', { class: 'm' }, h('div', { class: 'k' }, 'Sets'), setsEl),
+    h('button', { class: 'primary finish', onclick: () => finishWorkout() }, d.editing_id ? 'Save' : 'Finish'));
+
+  const cards = d.exercises.map((e, ei) => exerciseCard(e, ei, updateTotals));
+  fill(view, head, title, ...cards,
+    d.exercises.length ? null : h('p', { class: 'empty' }, 'Add your first exercise to get going.'),
+    h('div', { class: 'live-foot' },
+      h('button', { class: 'primary', onclick: () => pickExercises((ids) => addExercisesToDraft(ids)) }, '+ Add exercises'),
+      h('button', { class: 'danger', onclick: async () => {
+        if (!confirm(d.editing_id ? 'Stop editing? Changes are lost.' : 'Discard this workout? Nothing will be saved.')) return;
+        await clearDraft(); setTab(d.editing_id ? 'history' : 'train');
+      } }, d.editing_id ? 'Cancel editing' : 'Discard workout')));
+  drawTimer();
+}
+
+function exerciseCard(e, ei, updateTotals) {
+  const d = state.draft;
+  const kind = e.kind;
+  const cols = kind === 'duration' ? ['Time'] : kind === 'distance' ? ['km', 'Time'] : [kind === 'bodyweight' ? '+kg' : kind === 'assisted' ? '−kg' : 'kg', 'Reps'];
+  const body = h('tbody');
+  const draw = () => {
+    let n = 0;
+    fill(body, ...e.sets.map((x, si) => {
+      if (x.set_type !== 'warmup') n++;
+      const prev = e.previous[si];
+      const label = SET_LABEL[x.set_type] || String(n);
+      const tr = h('tr', { class: x.done ? 'done' : '' });
+      const inputs = [];
+      const mk = (key, ph, mode = 'decimal', width) => {
+        const isTime = key === 'duration_sec';
+        const inp = h('input', { class: 'num', type: 'text', inputmode: isTime ? 'numeric' : mode,
+          value: isTime ? (x[key] != null ? dur(x[key]) : '') : (x[key] ?? ''), placeholder: ph ?? '', 'aria-label': `Set ${label} ${key.replace('_', ' ')}`, style: width ? `width:${width}px` : null });
+        inp.addEventListener('input', () => {
+          x[key] = isTime ? parseDur(inp.value) : (inp.value === '' ? null : +inp.value.replace(',', '.'));
+          persist(); updateTotals();
+        });
+        inp.addEventListener('focus', () => inp.select());
+        inputs.push(inp);
+        return h('td', {}, inp);
+      };
+      const ph = (key) => {
+        if (prev && prev[key] != null) return key === 'duration_sec' ? dur(prev[key]) : kg(prev[key]);
+        if (key === 'reps' && e.target_reps) return String(e.target_reps).split('-')[0];
+        return '';
+      };
+      const cells = kind === 'duration' ? [mk('duration_sec', ph('duration_sec'), 'numeric', 80)]
+        : kind === 'distance' ? [mk('distance_km', ph('distance_km')), mk('duration_sec', ph('duration_sec'), 'numeric', 72)]
+          : [mk('weight_kg', ph('weight_kg')), mk('reps', ph('reps'), 'numeric')];
+      tr.append(
+        h('td', {}, h('button', { class: `set-no ${x.set_type}`, 'aria-label': `Set ${label} options`, onclick: () => setMenu(e, si, draw) }, label)),
+        h('td', { class: 'prev' }, prev ? h('button', { 'aria-label': 'Use last time\'s numbers', onclick: () => {
+          for (const k of ['weight_kg', 'reps', 'distance_km', 'duration_sec']) if (prev[k] != null) x[k] = prev[k];
+          persist(); draw(); updateTotals();
+        } }, setText(prev)) : '—'),
+        ...cells,
+        h('td', {}, h('button', { class: 'tick', 'aria-label': x.done ? `Untick set ${label}` : `Tick set ${label}`, 'aria-pressed': String(!!x.done), onclick: () => {
+          if (!x.done) {
+            // Empty boxes take the greyed-out numbers, like Hevy.
+            for (const k of ['weight_kg', 'reps', 'distance_km', 'duration_sec']) {
+              if (x[k] == null && prev && prev[k] != null) x[k] = prev[k];
+            }
+            if (x.reps == null && kind !== 'duration' && kind !== 'distance' && e.target_reps) x.reps = +String(e.target_reps).split('-')[0] || null;
+            const hasNumbers = kind === 'duration' ? x.duration_sec : kind === 'distance' ? (x.distance_km || x.duration_sec) : x.reps;
+            if (!hasNumbers) { toast(kind === 'duration' ? 'Enter a time first.' : kind === 'distance' ? 'Enter a distance or time first.' : 'Enter the reps first.'); return; }
+            x.done = true;
+            if (!d.editing_id && e.rest_sec > 0) startTimer(e.rest_sec, e.name);
+            if (navigator.vibrate) navigator.vibrate(15);
+          } else {
+            x.done = false;
+          }
+          persist(); draw(); updateTotals();
+        } }, icon(ICONS.tick))));
+      return tr;
+    }));
+  };
+  draw();
+  const note = h('input', { class: 'ex-note', type: 'text', value: e.notes || '', placeholder: 'Add a note (seat height, grip…)', 'aria-label': `${e.name} note`, maxlength: 300 });
+  note.addEventListener('input', () => { e.notes = note.value; persist(); });
+  const sub = [e.target_reps ? `Target ${e.target_reps} reps` : null, e.rest_sec ? `Rest ${dur(e.rest_sec)}` : 'Rest off'].filter(Boolean).join(' · ');
+  return h('section', { class: 'ex', 'aria-label': e.name },
+    h('div', { class: 'ex-head' },
+      h('div', {}, h('h3', {}, e.name), h('div', { class: 'sub' }, sub)),
+      h('button', { class: 'icon-btn', 'aria-label': `${e.name} options`, onclick: () => exerciseMenu(e, ei) }, icon(ICONS.more))),
+    note,
+    h('table', { class: 'sets' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Set'), h('th', {}, 'Previous'), ...cols.map((c) => h('th', {}, c)), h('th', {}, h('span', { class: 'sr' }, '')))),
+      body),
+    h('button', { class: 'add-set', onclick: () => {
+      const last = e.sets[e.sets.length - 1];
+      const ns = blankSet('normal');
+      if (last) for (const k of ['weight_kg', 'reps', 'distance_km', 'duration_sec']) ns[k] = last[k];
+      e.sets.push(ns); persist(); draw();
+    } }, '+ Add set'));
+}
+
+function setMenu(e, si, redraw) {
+  const x = e.sets[si];
+  const pick = (t) => { x.set_type = t; persist(); closeSheet(); redraw(); };
+  openSheet('Set type',
+    ...[['normal', 'Normal set'], ['warmup', 'Warm-up (not counted in volume or PRs)'], ['drop', 'Drop set'], ['failure', 'To failure']].map(([t, l]) =>
+      h('button', { class: t === x.set_type ? 'primary' : 'secondary', onclick: () => pick(t) }, l)),
+    h('button', { class: 'danger', onclick: () => { e.sets.splice(si, 1); persist(); closeSheet(); renderLogger(); } }, 'Remove this set'));
+}
+
+function exerciseMenu(e, ei) {
+  const d = state.draft;
+  const rest = select(REST_CHOICES.map((r) => [r, r ? dur(r) : 'Off']), REST_CHOICES.includes(e.rest_sec) ? e.rest_sec : 90);
+  rest.addEventListener('change', () => { e.rest_sec = +rest.value; persist(); renderLogger(); });
+  openSheet(e.name,
+    field('Rest timer', rest),
+    e.kind === 'weight' ? h('button', { class: 'secondary', onclick: () => plateSheet(lastWeight(e)) }, 'Plate maths') : null,
+    h('button', { class: 'secondary', onclick: () => showExercise(e.exercise_id) }, 'History and records'),
+    h('button', { class: 'secondary', onclick: () => pickExercises(async (ids) => {
+      if (!ids.length) return;
+      const n = exById(ids[0]);
+      let prev = {};
+      try { prev = await api(`/api/previous?ids=${n.id}`); } catch { /* */ }
+      Object.assign(e, { exercise_id: n.id, name: n.name, kind: n.kind, muscle: n.muscle, rest_sec: n.rest_sec, previous: prev[n.id] || [] });
+      persist(); renderLogger();
+    }) }, 'Replace exercise'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'secondary', disabled: ei === 0, onclick: () => { d.exercises.splice(ei - 1, 0, d.exercises.splice(ei, 1)[0]); persist(); closeSheet(); renderLogger(); } }, 'Move up'),
+      h('button', { class: 'secondary', disabled: ei === d.exercises.length - 1, onclick: () => { d.exercises.splice(ei + 1, 0, d.exercises.splice(ei, 1)[0]); persist(); closeSheet(); renderLogger(); } }, 'Move down')),
+    h('button', { class: 'danger', onclick: () => { d.exercises.splice(ei, 1); persist(); closeSheet(); renderLogger(); } }, 'Remove exercise'));
+}
+function lastWeight(e) {
+  const withW = [...e.sets].reverse().find((x) => x.weight_kg) || [...(e.previous || [])].reverse().find((x) => x.weight_kg);
+  return withW ? withW.weight_kg : '';
+}
+
+// ---------- Plate maths ----------
+
+const PLATE_COLOURS = { 25: '#C62828', 20: '#1565C0', 15: '#F9A825', 10: '#2E7D32', 5: '#ECEFF1', 2.5: '#37474F', 1.25: '#9E9E9E' };
+function platesFor(total, bar, plates) {
+  let side = (total - bar) / 2;
+  if (side < 0) return null;
+  const out = [];
+  for (const p of plates) {
+    while (side >= p - 1e-9) { out.push(p); side -= p; }
+  }
+  return { plates: out, left: Math.round(side * 2 * 100) / 100 };
+}
+function plateSheet(weight = '') {
+  const plates = state.settings.plates.split(',').map(Number).filter(Boolean).sort((a, b) => b - a);
+  const inp = h('input', { type: 'number', inputmode: 'decimal', step: '0.25', value: weight || '' });
+  const barSel = select([['20', 'Olympic bar 20 kg'], ['15', 'Women\'s bar 15 kg'], ['10', 'EZ / light bar 10 kg'], ['0', 'No bar (plates only)']], state.settings.bar_kg);
+  if (![...barSel.options].some((o) => o.value === barSel.value)) barSel.append(h('option', { value: state.settings.bar_kg }, `${state.settings.bar_kg} kg bar`)), barSel.value = state.settings.bar_kg;
+  const out = h('div', { class: 'stack' });
+  const draw = () => {
+    const total = +inp.value, bar = +barSel.value;
+    if (!total) { fill(out, h('p', { class: 'hint' }, 'Type the total weight you want on the bar.')); return; }
+    const r = platesFor(total, bar, plates);
+    if (!r) { fill(out, h('p', { class: 'hint' }, `That's less than the bar (${bar} kg).`)); return; }
+    const vis = h('div', { class: 'plate-vis', 'aria-hidden': 'true' }, h('div', { class: 'bar' }), h('div', { class: 'collar' }),
+      ...r.plates.map((p) => h('div', { class: 'p', style: `background:${PLATE_COLOURS[p] || '#795548'};height:${40 + Math.min(p, 25) * 3.4}px;width:${p >= 10 ? 18 : 12}px;${p === 5 ? 'color:#333;' : ''}` }, kg(p))));
+    const counts = {};
+    for (const p of r.plates) counts[p] = (counts[p] || 0) + 1;
+    fill(out, vis,
+      h('p', { style: 'text-align:center;margin:0;font-weight:700' }, r.plates.length ? 'On each side:' : 'Just the bar.'),
+      h('div', { class: 'plate-list' }, Object.entries(counts).sort((a, b) => b[0] - a[0]).map(([p, c]) => h('span', { class: 'pill' }, `${c} × ${kg(p)} kg`))),
+      r.left ? h('p', { class: 'hint', style: 'text-align:center' }, `${kg(r.left)} kg can't be made with your plates, so this loads ${kg(total - r.left)} kg.`) : null);
+  };
+  inp.addEventListener('input', draw); barSel.addEventListener('change', draw);
+  draw();
+  openSheet('Plate maths', h('div', { class: 'grid2' }, field('Total weight (kg)', inp), field('Bar', barSel)), out,
+    h('p', { class: 'hint' }, `Plates you have: ${plates.map(kg).join(', ')} kg. Change them in Settings.`));
+}
+
+// ---------- Rest timer ----------
+// Kept as an end time, so it's right even if the phone locks or the page reloads.
+
+let timerTick = null, audioCtx = null, beep = null;
+function timerState() { try { return JSON.parse(localStorage.getItem('kintore:timer') || 'null'); } catch { return null; } }
+function saveTimer2(t) { try { if (t) localStorage.setItem('kintore:timer', JSON.stringify(t)); else localStorage.removeItem('kintore:timer'); } catch { /* */ } }
+function startTimer(sec, name) {
+  saveTimer2({ end: Date.now() + sec * 1000, total: sec, name });
+  scheduleBeep();
+  drawTimer();
+}
+function stopTimer() { saveTimer2(null); cancelBeep(); drawTimer(); }
+function adjustTimer(by) {
+  const t = timerState(); if (!t) return;
+  t.end += by * 1000; t.total = Math.max(1, t.total + by);
+  saveTimer2(t); scheduleBeep(); drawTimer();
+}
+function cancelBeep() { if (beep) { try { beep.stop(); } catch { /* */ } beep = null; } }
+function scheduleBeep() {
+  // Booked ahead on the audio clock, so it still sounds if the browser slows the page down.
+  cancelBeep();
+  const t = timerState(); if (!t) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const at = audioCtx.currentTime + Math.max(0, (t.end - Date.now()) / 1000);
+    const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+    osc.frequency.value = 880; osc.connect(gain); gain.connect(audioCtx.destination);
+    gain.gain.setValueAtTime(0, at);
+    for (let i = 0; i < 3; i++) { gain.gain.setValueAtTime(0.25, at + i * 0.3); gain.gain.setValueAtTime(0, at + i * 0.3 + 0.15); }
+    osc.start(at); osc.stop(at + 1);
+    beep = osc;
+  } catch { /* no sound available */ }
+}
+function drawTimer() {
+  const box = document.getElementById('timer');
+  const wrap = document.getElementById('wrap');
+  const t = state.draft ? timerState() : null;
+  clearInterval(timerTick);
+  if (!t) { box.hidden = true; wrap.classList.remove('has-timer'); return; }
+  box.hidden = false; wrap.classList.add('has-timer');
+  const tEl = h('div', { class: 't' }), bar = h('div', { class: 'bar' }), k = h('div', { class: 'k' }, 'Rest');
+  fill(box, h('div', { class: 'timer-in', role: 'timer', 'aria-label': 'Rest timer' },
+    h('div', {}, k, tEl), h('div', { class: 'small', style: 'opacity:.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, t.name || ''),
+    h('button', { 'aria-label': 'Take 15 seconds off', onclick: () => adjustTimer(-15) }, '−15'),
+    h('button', { 'aria-label': 'Add 15 seconds', onclick: () => adjustTimer(15) }, '+15'),
+    h('button', { onclick: () => stopTimer() }, 'Skip'), bar));
+  let buzzed = false;
+  const upd = () => {
+    const left = Math.round((t.end - Date.now()) / 1000);
+    if (left > 0) {
+      tEl.textContent = dur(left);
+      bar.style.width = `${Math.max(0, Math.min(100, 100 - (left / t.total) * 100))}%`;
+      box.classList.remove('over');
+    } else {
+      tEl.textContent = 'Go!'; k.textContent = 'Rest over'; bar.style.width = '100%';
+      box.classList.add('over');
+      if (!buzzed) { buzzed = true; if (navigator.vibrate) navigator.vibrate([200, 100, 200]); }
+      if (left < -8) stopTimer();
+    }
+  };
+  upd();
+  timerTick = setInterval(upd, 250);
+}
+
+// ---------- Finishing ----------
+
+function finishWorkout() {
+  const d = state.draft;
+  const done = d.exercises.reduce((n, e) => n + e.sets.filter((x) => x.done).length, 0);
+  const undone = d.exercises.reduce((n, e) => n + e.sets.filter((x) => !x.done).length, 0);
+  if (!done) { toast('Tick at least one set first.'); return; }
+  const title = h('input', { type: 'text', value: d.title, maxlength: 60 });
+  const notes = h('textarea', { placeholder: 'How did it go?' }, d.notes || '');
+  const upd = h('input', { type: 'checkbox' });
+  const when = d.editing_id ? h('input', { type: 'datetime-local', value: d.started_at.slice(0, 16) }) : null;
+  const length = d.editing_id ? h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 600, value: d.duration_min || 60 }) : null;
+  openSheet(d.editing_id ? 'Save changes' : 'Finish workout',
+    field('Name', title), field('Notes', notes),
+    when ? h('div', { class: 'grid2' }, field('Started', when), field('Minutes', length)) : null,
+    undone && !d.editing_id ? h('p', { class: 'hint' }, `${undone} unticked set${undone > 1 ? 's' : ''} won't be saved.`) : null,
+    d.routine_id && !d.editing_id ? h('label', { class: 'check' }, upd, 'Update the routine with today\'s exercises and set counts') : null,
+    h('button', { class: 'primary', onclick: async (ev) => {
+      ev.target.disabled = true;
+      const exercises = d.exercises.map((e) => ({ ...e, sets: e.sets.filter((x) => d.editing_id || x.done).map((x) => ({ ...x, done: true })) }));
+      let started = d.started_at, ended = localISO();
+      if (d.editing_id) {
+        started = `${when.value}:00`;
+        ended = localISO(new Date(new Date(started).getTime() + (+length.value || 60) * 60000));
+      }
+      const payload = { title: title.value, notes: notes.value, routine_id: d.routine_id, started_at: started, ended_at: ended, exercises, update_routine: upd.checked };
+      const w = await run(() => api(d.editing_id ? `/api/workouts/${d.editing_id}` : '/api/workouts', { method: d.editing_id ? 'PUT' : 'POST', body: payload }));
+      ev.target.disabled = false;
+      if (!w) return;
+      const wasEdit = !!d.editing_id;
+      await clearDraft();
+      if (wasEdit) { closeSheet(); toast('Workout updated.'); setTab('history'); return; }
+      showSummary(w);
+      setTab('train');
+    } }, d.editing_id ? 'Save changes' : 'Save workout'));
+}
+
+function showSummary(w) {
+  openSheet('Workout saved',
+    h('h3', { style: 'margin:0' }, w.title),
+    h('div', { class: 'summary-big' },
+      h('div', {}, h('div', { class: 'v' }, mins(w.duration_min)), h('div', { class: 'k' }, 'Time')),
+      h('div', {}, h('div', { class: 'v' }, `${w.volume_kg.toLocaleString()} kg`), h('div', { class: 'k' }, 'Volume')),
+      h('div', {}, h('div', { class: 'v' }, String(w.set_count)), h('div', { class: 'k' }, 'Sets'))),
+    w.prs.length ? h('div', { class: 'pr-list' }, h('b', {}, `🏆 ${w.prs.length} new record${w.prs.length > 1 ? 's' : ''}`),
+      w.prs.map((p) => h('div', { class: 'pr-item' }, h('b', {}, p.exercise), `${p.record}: ${prValue(p.key, p.value)} (was ${prValue(p.key, p.previous)})`)))
+      : h('p', { class: 'hint' }, 'No new records this time. Consistency is what counts.'),
+    h('p', { class: 'hint' }, w.yotei === 'ticked' ? '✓ Ticked off in Yotei.' : w.yotei === 'failed' ? 'Couldn\'t reach Yotei to tick it off. Tick it there by hand.' : ''),
+    h('button', { class: 'primary', onclick: closeSheet }, 'Done'));
+}
+function prValue(key, v) {
+  if (key === 'most_reps') return `${v} reps`;
+  if (key === 'longest') return dur(v);
+  if (key === 'farthest') return `${kg(v)} km`;
+  return `${kg(v)} kg`;
+}
+
+// ---------- History ----------
+
+async function renderHistory(more = false) {
+  if (!more) {
+    fill(view, h('p', { class: 'empty' }, 'Loading…'));
+    try {
+      const r = await api('/api/workouts?limit=20');
+      state.history = r.workouts; state.historyTotal = r.total;
+    } catch (e) { fill(view, h('p', { class: 'empty' }, e.message)); return; }
+  }
+  if (state.tab !== 'history') return;
+  if (!state.history.length) {
+    fill(view, h('p', { class: 'empty' }, 'No workouts yet. Finish one, or bring your Hevy history in from Settings.'),
+      h('button', { class: 'secondary', onclick: openSettings }, 'Import from Hevy'));
+    return;
+  }
+  const parts = [];
+  let month = '';
+  for (const w of state.history) {
+    const m = `${MONTHS[+w.started_at.slice(5, 7) - 1]} ${w.started_at.slice(0, 4)}`;
+    if (m !== month) { month = m; parts.push(h('div', { class: 'month' }, m)); }
+    parts.push(h('button', { class: 'workout', style: 'margin-bottom:8px', onclick: () => showWorkout(w.id) },
+      h('div', { class: 'row between' }, h('h3', {}, w.title), w.prs ? h('span', { class: 'pill pr' }, `🏆 ${w.prs}`) : null),
+      h('div', { class: 'meta' }, h('span', {}, niceDate(w.started_at)), h('span', {}, mins(w.duration_min)),
+        w.volume_kg ? h('span', {}, `${w.volume_kg.toLocaleString()} kg`) : null, h('span', {}, `${w.set_count} sets`)),
+      h('ul', {}, w.exercises.slice(0, 5).map((e) => h('li', {}, `${e.sets.filter((x) => x.set_type !== 'warmup').length} × ${e.name}`)),
+        w.exercises.length > 5 ? h('li', { class: 'muted' }, `+ ${w.exercises.length - 5} more`) : null)));
+  }
+  if (state.history.length < state.historyTotal) {
+    parts.push(h('button', { class: 'secondary', onclick: async (ev) => {
+      ev.target.disabled = true;
+      const last = state.history[state.history.length - 1].started_at;
+      const r = await run(() => api(`/api/workouts?limit=20&before=${encodeURIComponent(last)}`));
+      if (r) { state.history.push(...r.workouts); renderHistory(true); }
+    } }, `Show more (${state.historyTotal - state.history.length} left)`));
+  }
+  fill(view, ...parts);
+}
+
+async function showWorkout(id) {
+  const w = await run(() => api(`/api/workouts/${id}`));
+  if (!w) return;
+  const prBy = {};
+  for (const p of w.prs) (prBy[p.exercise] = prBy[p.exercise] || []).push(p);
+  openSheet(w.title,
+    h('div', { class: 'meta muted small' }, `${niceDate(w.started_at)} at ${w.started_at.slice(11, 16)} · ${mins(w.duration_min)} · ${w.volume_kg.toLocaleString()} kg · ${w.set_count} sets${w.source === 'hevy' ? ' · from Hevy' : ''}`),
+    w.notes ? h('p', { style: 'margin:0' }, w.notes) : null,
+    w.exercises.map((e) => {
+      let n = 0;
+      return h('div', { class: 'detail-ex' },
+        h('h4', {}, h('button', { class: 'link', style: 'padding:0;min-height:0;font-size:15px', onclick: () => showExercise(e.exercise_id) }, e.name)),
+        e.notes ? h('p', { class: 'hint', style: 'margin-bottom:4px' }, e.notes) : null,
+        e.sets.map((x) => {
+          if (x.set_type !== 'warmup') n++;
+          return h('div', { class: 'set-line' }, h('span', { class: 'no' }, SET_LABEL[x.set_type] || String(n)), h('span', {}, setText(x)),
+            h('span', { class: 'muted small' }, e.kind === 'weight' && x.reps && x.reps <= 12 && x.weight_kg ? `~${kg(Math.round(x.weight_kg * (1 + x.reps / 30)))} 1RM` : ''));
+        }),
+        (prBy[e.name] || []).map((p) => h('span', { class: 'pill pr', style: 'margin:4px 4px 0 0' }, `🏆 ${p.record}`)));
+    }),
+    h('button', { class: 'primary', onclick: () => repeatWorkout(w) }, 'Do this workout again'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'secondary', onclick: () => editWorkout(w) }, 'Edit'),
+      h('button', { class: 'secondary', onclick: async () => {
+        const name = prompt('Name for the new routine', w.title);
+        if (!name) return;
+        if (await run(() => api(`/api/workouts/${w.id}/routine`, { method: 'POST', body: { name } }), 'Saved as a routine.')) closeSheet();
+      } }, 'Save as routine')),
+    h('button', { class: 'danger', onclick: async () => {
+      if (!confirm('Delete this workout for good?')) return;
+      if (await run(() => api(`/api/workouts/${w.id}`, { method: 'DELETE' }), 'Workout deleted.') !== undefined) { closeSheet(); renderHistory(); }
+    } }, 'Delete workout'));
+}
+
+async function repeatWorkout(w) {
+  if (state.draft && !confirm('You have a workout going. Throw it away and start this one?')) return;
+  let prev = {};
+  try { prev = await api(`/api/previous?ids=${w.exercises.map((e) => e.exercise_id).join(',')}`); } catch { /* */ }
+  setDraft({ title: w.title, routine_id: w.routine_id, started_at: localISO(), notes: '',
+    exercises: w.exercises.map((e) => {
+      const ex = exById(e.exercise_id) || {};
+      return { exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: ex.rest_sec ?? 90, target_reps: null, notes: e.notes || '',
+        previous: prev[e.exercise_id] || [], sets: e.sets.map((x) => blankSet(x.set_type)) };
+    }) });
+  closeSheet(); setTab('train');
+}
+function editWorkout(w) {
+  if (state.draft && !confirm('You have a workout going. Throw it away to edit this one?')) return;
+  setDraft({ editing_id: w.id, title: w.title, routine_id: w.routine_id, started_at: w.started_at, duration_min: w.duration_min, notes: w.notes || '',
+    exercises: w.exercises.map((e) => ({ exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: 0, target_reps: null,
+      notes: e.notes || '', previous: [], sets: e.sets.map((x) => ({ ...x, done: true })) })) });
+  closeSheet(); setTab('train');
+}
+
+// ---------- Exercises ----------
+
+function renderExercises() {
+  const q = h('input', { class: 'search', type: 'search', placeholder: 'Search exercises', value: state.exFilter.q, 'aria-label': 'Search exercises' });
+  const chips = h('div', { class: 'chips' });
+  const list = h('div', { class: 'ex-list' });
+  const drawChips = () => fill(chips, ...['All', 'Done before', ...state.muscles].map((m) =>
+    h('button', { class: 'chip', 'aria-pressed': String(m === state.exFilter.muscle), onclick: () => { state.exFilter.muscle = m; drawChips(); draw(); } }, m)));
+  const draw = () => {
+    const term = state.exFilter.q.trim().toLowerCase(), m = state.exFilter.muscle;
+    const found = state.exercises.filter((e) => (m === 'All' || (m === 'Done before' ? e.times > 0 : e.muscle === m)) && (!term || e.name.toLowerCase().includes(term)));
+    fill(list, ...found.map((e) => h('button', { class: 'ex-row', onclick: () => showExercise(e.id) },
+      h('span', { class: 'ico' }, initials(e.name)),
+      h('span', { class: 'txt' }, h('div', { class: 'name' }, e.name),
+        h('div', { class: 'sub' }, `${e.muscle} · ${e.equipment}${e.times ? ` · ${e.times} workout${e.times > 1 ? 's' : ''}, last ${niceDate(e.last_done)}` : ''}`)))));
+    if (!found.length) list.append(h('div', { class: 'empty' }, 'Nothing matches.'));
+  };
+  q.addEventListener('input', () => { state.exFilter.q = q.value; draw(); });
+  drawChips(); draw();
+  fill(view, q, h('div', { style: 'height:8px' }), chips, list,
+    h('button', { class: 'secondary', style: 'margin-top:12px', onclick: () => newExercise(() => { closeSheet(); renderExercises(); }) }, '+ New exercise'));
+}
+
+function lineChart(points, opts = {}) {
+  // points: [{x: 'YYYY-MM-DD', y: number}]
+  const W = 340, H = 170, L = 38, R = 10, T = 12, B = 24;
+  const svg = s('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': opts.label || 'Progress chart' });
+  const byDay = new Map();  // two sessions on one day: keep the better one
+  for (const p of points) if (!byDay.has(p.x) || p.y > byDay.get(p.x).y) byDay.set(p.x, p);
+  points = [...byDay.values()];
+  if (points.length < 2) {
+    svg.append(s('text', { class: 'lbl', x: W / 2, y: H / 2, 'text-anchor': 'middle' }, points.length ? 'One session so far. The graph fills in as you go.' : 'Nothing to show yet.'));
+    return svg;
+  }
+  const xs = points.map((p) => new Date(`${p.x}T12:00:00`).getTime());
+  const ys = points.map((p) => p.y);
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const padY = (hi - lo) * 0.1; lo = Math.max(0, lo - padY); hi += padY;
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  const X = (t) => L + ((t - x0) / (x1 - x0 || 1)) * (W - L - R);
+  const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  for (let i = 0; i <= 3; i++) {
+    const v = lo + ((hi - lo) * i) / 3;
+    svg.append(s('line', { class: 'grid', x1: L, x2: W - R, y1: Y(v), y2: Y(v) }),
+      s('text', { class: 'lbl', x: L - 6, y: Y(v) + 4, 'text-anchor': 'end' }, opts.fmt ? opts.fmt(v) : String(Math.round(v))));
+  }
+  const pts = points.map((p, i) => [X(xs[i]), Y(p.y)]);
+  svg.append(s('path', { class: 'area', d: `M${pts[0][0]},${H - B} ${pts.map((p) => `L${p[0]},${p[1]}`).join(' ')} L${pts[pts.length - 1][0]},${H - B}Z` }),
+    s('path', { class: 'line', d: `M${pts.map((p) => p.join(',')).join(' L')}` }));
+  if (points.length <= 40) for (const p of pts) svg.append(s('circle', { class: 'dot', cx: p[0], cy: p[1], r: 3 }));
+  const lab = (t) => { const d = new Date(t); return `${d.getDate()} ${MONTHS[d.getMonth()]}${new Date(x0).getFullYear() !== new Date(x1).getFullYear() ? ` ${String(d.getFullYear()).slice(2)}` : ''}`; };
+  svg.append(s('text', { class: 'lbl', x: L, y: H - 6 }, lab(x0)), s('text', { class: 'lbl', x: W - R, y: H - 6, 'text-anchor': 'end' }, lab(x1)));
+  return svg;
+}
+
+async function showExercise(id) {
+  const d = await run(() => api(`/api/exercises/${id}/history`));
+  if (!d) return;
+  const ex = d.exercise;
+  const metrics = ex.kind === 'weight' ? [['e1rm', 'Best 1RM'], ['heaviest', 'Heaviest'], ['volume', 'Volume'], ['total_reps', 'Reps']]
+    : ex.kind === 'duration' ? [['longest', 'Longest']] : ex.kind === 'distance' ? [['farthest', 'Distance']]
+      : [['most_reps', 'Most reps'], ['total_reps', 'Total reps'], ['heaviest', 'Added kg']];
+  let metric = metrics[0][0], range = 'all';
+  const chartBox = h('div');
+  const seg = h('div', { class: 'seg' });
+  const rangeSeg = h('div', { class: 'seg' });
+  const fmtFor = (k) => (k === 'longest' ? (v) => dur(v) : (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`));
+  const draw = () => {
+    fill(seg, ...metrics.map(([k, l]) => h('button', { 'aria-pressed': String(k === metric), onclick: () => { metric = k; draw(); } }, l)));
+    fill(rangeSeg, ...[['3m', '3 months'], ['1y', 'Year'], ['all', 'All time']].map(([k, l]) => h('button', { 'aria-pressed': String(k === range), onclick: () => { range = k; draw(); } }, l)));
+    const cut = range === 'all' ? '' : new Date(Date.now() - (range === '3m' ? 91 : 365) * 864e5).toISOString().slice(0, 10);
+    const pts = d.sessions.filter((x) => x.date >= cut && x[metric] != null && x[metric] !== 0).map((x) => ({ x: x.date, y: x[metric] }));
+    fill(chartBox, lineChart(pts, { fmt: fmtFor(metric), label: `${ex.name} progress` }));
+  };
+  draw();
+  const recs = Object.entries(d.records);
+  const form = exerciseForm(ex);
+  openSheet(ex.name,
+    h('div', { class: 'small muted' }, `${ex.muscle} · ${ex.equipment} · ${d.sessions.length} workout${d.sessions.length === 1 ? '' : 's'}`),
+    d.sessions.length ? [seg, h('div', { class: 'card', style: 'padding:10px' }, chartBox), rangeSeg] : h('p', { class: 'empty' }, 'Not done yet. Records and graphs show up after your first workout with it.'),
+    recs.length ? [h('div', { class: 'section-title' }, 'Records'),
+      h('div', { class: 'records' }, recs.map(([k, r]) => h('div', { class: 'record' }, h('div', { class: 'k' }, r.name), h('div', { class: 'v' }, prValue(k, r.value)), h('div', { class: 'd' }, niceDate(r.date)))))] : null,
+    d.rep_records.length ? [h('div', { class: 'section-title' }, 'Best weight for each rep count'),
+      h('table', { class: 'mini' }, h('thead', {}, h('tr', {}, h('th', {}, 'Reps'), h('th', {}, 'Weight'), h('th', {}, 'Date'))),
+        h('tbody', {}, d.rep_records.map((r) => h('tr', {}, h('td', {}, String(r.reps)), h('td', {}, `${kg(r.weight_kg)} kg`), h('td', { class: 'muted' }, niceDate(r.date))))))] : null,
+    d.sessions.length ? [h('div', { class: 'section-title' }, 'Recent'),
+      d.sessions.slice(-8).reverse().map((x) => h('div', { class: 'measure-row' }, h('span', {}, niceDate(x.date)),
+        h('span', { class: 'muted', style: 'text-align:right' }, x.sets.filter((y) => y.set_type !== 'warmup').map(setText).join(', '))))] : null,
+    h('div', { class: 'section-title' }, 'Details'), ...form.els,
+    h('button', { class: 'primary', onclick: async () => {
+      if (await run(() => api(`/api/exercises/${ex.id}`, { method: 'PUT', body: form.values() }), 'Saved.')) { await loadExercises(); if (state.tab === 'exercises') renderExercises(); }
+    } }, 'Save details'),
+    !d.sessions.length ? h('button', { class: 'danger', onclick: async () => {
+      if (!confirm(`Delete ${ex.name}?`)) return;
+      if (await run(() => api(`/api/exercises/${ex.id}`, { method: 'DELETE' }), 'Deleted.') !== undefined) { await loadExercises(); closeSheet(); render(); }
+    } }, 'Delete exercise') : null);
+}
+
+// ---------- Body ----------
+
+const MEASURE_LABELS = { weight_kg: ['Body weight', 'kg'], body_fat: ['Body fat', '%'], waist_cm: ['Waist', 'cm'], chest_cm: ['Chest', 'cm'],
+  arm_cm: ['Arm', 'cm'], thigh_cm: ['Thigh', 'cm'], neck_cm: ['Neck', 'cm'], hips_cm: ['Hips', 'cm'] };
+
+async function renderBody() {
+  let ms, photos;
+  try { [ms, photos] = await Promise.all([api('/api/measurements'), api('/api/photos')]); } catch (e) { fill(view, h('p', { class: 'empty' }, e.message)); return; }
+  if (state.tab !== 'body') return;
+  const have = Object.keys(MEASURE_LABELS).filter((k) => ms.some((m) => m[k] != null));
+  let metric = have[0] || 'weight_kg';
+  const chartBox = h('div'), seg = h('div', { class: 'chips' });
+  const draw = () => {
+    fill(seg, ...have.map((k) => h('button', { class: 'chip', 'aria-pressed': String(k === metric), onclick: () => { metric = k; draw(); } }, MEASURE_LABELS[k][0])));
+    const pts = ms.filter((m) => m[metric] != null).map((m) => ({ x: m.date, y: m[metric] })).reverse();
+    fill(chartBox, lineChart(pts, { fmt: (v) => v.toFixed(v < 100 ? 1 : 0), label: MEASURE_LABELS[metric][0] }));
+  };
+  draw();
+  const latest = (k) => ms.find((m) => m[k] != null);
+  const w = latest('weight_kg');
+  const older = w ? ms.find((m) => m.weight_kg != null && m.date <= new Date(new Date(w.date).getTime() - 28 * 864e5).toISOString().slice(0, 10)) : null;
+
+  const selected = [];
+  const grid = h('div', { class: 'photos' });
+  const compareBtn = h('button', { class: 'secondary', disabled: true, onclick: () => {
+    const [a, b] = selected.map((id) => photos.find((p) => p.id === id)).sort((x, y) => x.date.localeCompare(y.date));
+    openSheet('Compare', h('div', { class: 'compare' },
+      [a, b].map((p) => h('figure', {}, h('img', { src: `/api/photos/${p.id}/image`, alt: `${p.pose} photo, ${niceDate(p.date)}` }), h('figcaption', {}, `${niceDate(p.date)} · ${p.pose}`)))),
+    h('p', { class: 'hint', style: 'text-align:center' }, `${Math.round((new Date(b.date) - new Date(a.date)) / 864e5)} days apart`));
+  } }, 'Pick two photos to compare');
+  const drawPhotos = () => fill(grid, ...photos.map((p) => h('button', { class: `photo${selected.includes(p.id) ? ' sel' : ''}`, 'aria-label': `${p.pose} photo, ${niceDate(p.date)}`, onclick: () => {
+    if (selected.includes(p.id)) selected.splice(selected.indexOf(p.id), 1);
+    else { selected.push(p.id); if (selected.length > 2) selected.shift(); }
+    compareBtn.disabled = selected.length !== 2;
+    compareBtn.textContent = selected.length === 2 ? 'Compare these two' : 'Pick two photos to compare';
+    drawPhotos();
+  }, ondblclick: () => photoSheet(p) }, h('img', { src: `/api/photos/${p.id}/image`, alt: '', loading: 'lazy' }), h('span', { class: 'cap' }, `${niceDate(p.date)} · ${p.pose}`))));
+  drawPhotos();
+
+  const fileInp = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
+  fileInp.addEventListener('change', () => uploadPhotos([...fileInp.files]));
+
+  fill(view, 
+    h('div', { class: 'stats-row' },
+      h('div', { class: 'stat' }, h('div', { class: 'k' }, 'Weight'), h('div', { class: 'v' }, w ? `${kg(w.weight_kg)} kg` : '—')),
+      h('div', { class: 'stat' }, h('div', { class: 'k' }, '4 weeks'), h('div', { class: 'v' }, w && older ? `${w.weight_kg - older.weight_kg >= 0 ? '+' : ''}${(w.weight_kg - older.weight_kg).toFixed(1)}` : '—')),
+      h('div', { class: 'stat' }, h('div', { class: 'k' }, 'Body fat'), h('div', { class: 'v' }, latest('body_fat') ? `${kg(latest('body_fat').body_fat)}%` : '—'))),
+    h('button', { class: 'primary', style: 'margin-top:10px', onclick: () => measureSheet(null, ms[0]) }, '+ Log measurements'),
+    have.length ? [h('div', { class: 'section-title' }, 'Progress'), seg, h('div', { class: 'card', style: 'padding:10px' }, chartBox)] : null,
+    h('div', { class: 'row between', style: 'margin:22px 2px 8px' }, h('div', { class: 'section-title', style: 'margin:0' }, 'Photos'),
+      h('button', { class: 'link', onclick: () => fileInp.click() }, '+ Add photos')), fileInp,
+    photos.length ? [grid, h('p', { class: 'hint', style: 'margin:8px 2px' }, 'Tap two to compare. Double-tap one to change or delete it. Photos stay on your server, with location data removed.'), compareBtn]
+      : h('p', { class: 'empty' }, 'No photos yet. Same spot, same light, every few weeks works best.'),
+    ms.length ? [h('div', { class: 'section-title' }, 'Log'),
+      h('div', { class: 'card' }, ms.slice(0, 30).map((m) => h('button', { class: 'measure-row', style: 'width:100%;border-left:0;border-right:0;border-bottom:0;background:none;text-align:left', onclick: () => measureSheet(m) },
+        h('b', {}, niceDate(m.date)),
+        h('span', { class: 'muted', style: 'text-align:right' }, Object.keys(MEASURE_LABELS).filter((k) => m[k] != null).map((k) => `${MEASURE_LABELS[k][0]} ${kg(m[k])}${MEASURE_LABELS[k][1] === '%' ? '%' : ` ${MEASURE_LABELS[k][1]}`}`).join(' · ')))))] : null);
+}
+
+function measureSheet(m, last) {
+  const today = localISO().slice(0, 10);
+  const date = h('input', { type: 'date', value: m ? m.date : today });
+  const inputs = {};
+  for (const k of Object.keys(MEASURE_LABELS)) inputs[k] = h('input', { type: 'number', inputmode: 'decimal', step: '0.1', value: m ? m[k] ?? '' : '', placeholder: !m && last && last[k] != null ? kg(last[k]) : '' });
+  openSheet(m ? 'Edit measurements' : 'Log measurements', field('Date', date),
+    h('div', { class: 'grid2' }, Object.entries(MEASURE_LABELS).map(([k, [l, u]]) => field(`${l} (${u})`, inputs[k]))),
+    h('p', { class: 'hint' }, 'Fill in whatever you measured. Greyed numbers are last time\'s.'),
+    h('button', { class: 'primary', onclick: async () => {
+      const payload = { date: date.value };
+      for (const k of Object.keys(inputs)) payload[k] = inputs[k].value === '' ? null : inputs[k].value;
+      if (await run(() => api(m ? `/api/measurements/${m.id}` : '/api/measurements', { method: m ? 'PUT' : 'POST', body: payload }), 'Saved.')) { closeSheet(); renderBody(); }
+    } }, 'Save'),
+    m ? h('button', { class: 'danger', onclick: async () => {
+      if (!confirm('Delete this entry?')) return;
+      if (await run(() => api(`/api/measurements/${m.id}`, { method: 'DELETE' }), 'Deleted.') !== undefined) { closeSheet(); renderBody(); }
+    } }, 'Delete entry') : null);
+}
+
+async function uploadPhotos(files) {
+  if (!files.length) return;
+  const pose = select(['Front', 'Side', 'Back', 'Other'], 'Front');
+  const date = h('input', { type: 'date', value: localISO().slice(0, 10) });
+  openSheet(`Add ${files.length} photo${files.length > 1 ? 's' : ''}`, h('div', { class: 'grid2' }, field('Date', date), field('Pose', pose)),
+    h('button', { class: 'primary', onclick: async (ev) => {
+      ev.target.disabled = true; ev.target.textContent = 'Uploading…';
+      let ok = 0;
+      for (const f of files) {
+        const form = new FormData();
+        form.append('photo', f); form.append('date', date.value); form.append('pose', pose.value);
+        if (await run(() => api('/api/photos', { method: 'POST', form }))) ok++;
+      }
+      toast(`${ok} photo${ok === 1 ? '' : 's'} added.`);
+      closeSheet(); renderBody();
+    } }, 'Upload'));
+}
+function photoSheet(p) {
+  openSheet(`${niceDate(p.date)} · ${p.pose}`, h('img', { src: `/api/photos/${p.id}/image`, alt: `${p.pose} photo`, style: 'width:100%;border-radius:12px' }),
+    h('button', { class: 'danger', onclick: async () => {
+      if (!confirm('Delete this photo for good?')) return;
+      if (await run(() => api(`/api/photos/${p.id}`, { method: 'DELETE' }), 'Photo deleted.') !== undefined) { closeSheet(); renderBody(); }
+    } }, 'Delete photo'));
+}
+
+// ---------- Settings ----------
+
+async function openSettings() {
+  const st = await run(() => api('/api/settings'));
+  if (!st) return;
+  state.settings = st;
+  const bar = h('input', { type: 'number', inputmode: 'decimal', step: '0.5', value: st.bar_kg });
+  const plates = h('input', { type: 'text', value: st.plates });
+  const rest = h('input', { type: 'number', inputmode: 'numeric', value: st.default_rest });
+  const yotei = h('input', { type: 'url', value: st.yotei_url, placeholder: `http://${location.hostname}:5050` });
+  const hub = h('input', { type: 'url', value: st.hub_url, placeholder: `http://${location.hostname}:8000` });
+  const theme = select([['auto', 'Same as my phone'], ['light', 'Light'], ['dark', 'Dark']], (() => { try { return localStorage.getItem('kintore:theme') || 'auto'; } catch { return 'auto'; } })());
+  theme.addEventListener('change', () => {
+    try { if (theme.value === 'auto') localStorage.removeItem('kintore:theme'); else localStorage.setItem('kintore:theme', theme.value); } catch { /* */ }
+    if (theme.value === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme.value;
+  });
+  const file = h('input', { type: 'file', accept: '.csv,text/csv', hidden: true });
+  const importOut = h('div');
+  file.addEventListener('change', async () => {
+    if (!file.files[0]) return;
+    fill(importOut, h('p', { class: 'hint' }, 'Importing…'));
+    const form = new FormData(); form.append('file', file.files[0]);
+    const r = await run(() => api('/api/import/hevy', { method: 'POST', form }));
+    file.value = '';
+    if (!r) { fill(importOut); return; }
+    await loadExercises();
+    fill(importOut, h('div', { class: 'card' },
+      h('b', {}, `Imported ${r.workouts} workout${r.workouts === 1 ? '' : 's'} (${r.sets} sets)`),
+      r.first ? h('p', { class: 'hint' }, `From ${niceDate(r.first)} to ${niceDate(r.last)}.`) : null,
+      r.skipped ? h('p', { class: 'hint' }, `${r.skipped} were already here, so they were skipped.`) : null,
+      r.new_exercises.length ? h('p', { class: 'hint' }, `New exercises added: ${r.new_exercises.join(', ')}. Check their muscle groups in Exercises.`) : null,
+      h('p', { class: 'hint' }, 'Tip: open a past workout in History and use "Save as routine" to rebuild your Hevy routines.')));
+  });
+  openSheet('Settings',
+    h('div', { class: 'section-title' }, 'Bring in Hevy history'),
+    h('p', { class: 'hint' }, 'In Hevy: Profile › Settings › Export & Import Data › Export Workouts. Save the file, then pick it here. Running it again only adds new workouts.'),
+    h('button', { class: 'primary', onclick: () => file.click() }, 'Choose Hevy CSV'), file, importOut,
+    h('div', { class: 'section-title' }, 'Gym'),
+    h('div', { class: 'grid2' }, field('Bar weight (kg)', bar), field('Default rest (seconds)', rest)),
+    field('Plates you have (kg, comma separated)', plates),
+    h('div', { class: 'section-title' }, 'Links'),
+    h('p', { class: 'hint' }, st.yotei_linked ? '✓ Linked to Yotei: finishing a workout ticks that day\'s gym session.' : 'Not linked to Yotei yet. Running Kintore\'s setup on the server links them.'),
+    field('Yotei address', yotei), field('Hub address', hub),
+    h('button', { class: 'primary', onclick: async () => {
+      const r = await run(() => api('/api/settings', { method: 'PUT', body: { bar_kg: bar.value, plates: plates.value, default_rest: rest.value, yotei_url: yotei.value, hub_url: hub.value } }), 'Settings saved.');
+      if (r) { state.settings = r; setHubLink(); }
+    } }, 'Save settings'),
+    h('div', { class: 'section-title' }, 'Appearance'), field('Theme', theme),
+    h('div', { class: 'section-title' }, 'Your data'),
+    h('a', { class: 'secondary', href: '/api/export.csv', style: 'display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--ink)' }, 'Download everything (Hevy-style CSV)'),
+    h('button', { class: 'secondary', onclick: async () => { await api('/api/logout', { method: 'POST' }); location.href = '/login'; } }, 'Log out'),
+    h('p', { class: 'hint' }, `Version ${st.version || 'unknown'}. Updates with Yotei's nightly update.`));
+}
+document.getElementById('settings-btn').addEventListener('click', openSettings);
+
+function setHubLink() {
+  document.getElementById('hub-link').href = state.settings.hub_url || `http://${location.hostname}:8000`;
+}
+
+// ---------- Start up ----------
+
+window.addEventListener('scroll', () => document.getElementById('top').classList.toggle('scrolled', window.scrollY > 4), { passive: true });
+
+async function boot() {
+  try {
+    const [st, server] = await Promise.all([api('/api/settings'), api('/api/draft'), loadExercises()]);
+    state.settings = st;
+    let local = null;
+    try { local = JSON.parse(localStorage.getItem('kintore:draft') || 'null'); } catch { /* */ }
+    // Carry on with whichever copy of the workout in progress is newer (this phone's or the server's).
+    state.draft = local && (!server || (local.saved_at || 0) >= (server.saved_at || 0)) ? local : server;
+    if (state.draft && server !== state.draft) persist(true);
+  } catch (e) { toast(e.message); }
+  setHubLink();
+  setTab('train');
+}
+boot();
