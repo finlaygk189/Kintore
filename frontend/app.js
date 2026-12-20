@@ -1,4 +1,23 @@
 'use strict';
+
+// Copy text. Phones only allow the modern clipboard on https pages, so on the plain http address
+// fall back to the older way (a hidden text box), which works there too.
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* try the old way */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
+  (document.querySelector('dialog[open]') || document.body).append(ta);
+  ta.focus();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
 // Kintore: gym tracker. Vanilla JS, no build step. Everything is built with h() (no innerHTML).
 
 // ---------- Helpers ----------
@@ -1481,7 +1500,7 @@ async function openSettings() {
           h('div', { class: 'copy-box' }, box,
             h('button', { class: 'primary', onclick: async () => {
               if (navigator.share) { try { await navigator.share({ title: 'Join me on Kintore', url: link }); return; } catch { /* fall back to copying */ } }
-              try { await navigator.clipboard.writeText(link); toast('Link copied.'); } catch { box.select(); }
+              if (await copyText(link)) toast('Link copied.'); else { box.select(); toast('Press and hold the link to copy it.'); }
             } }, navigator.share ? 'Share' : 'Copy'),
             h('button', { class: 'secondary', 'aria-label': 'Cancel invite', onclick: async () => { await run(() => api(`/api/admin/invites/${i.code}`, { method: 'DELETE' })); drawPeople(); } }, '✕')));
       }),
