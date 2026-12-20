@@ -41,6 +41,7 @@ const ICONS = {
 };
 
 class ApiError extends Error {}
+class OfflineError extends ApiError {}
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {}, credentials: 'same-origin' };
   if (opts.form) init.body = opts.form;
@@ -48,7 +49,12 @@ async function api(path, opts = {}) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
-  const res = await fetch(path, init);
+  let res;
+  try { res = await fetch(path, init); } catch { throw new OfflineError('You\'re offline. This will work again when you have signal.'); }
+  if (res.status === 503) {
+    const d = await res.clone().json().catch(() => null);
+    if (d && d.offline) throw new OfflineError('You\'re offline. This will work again when you have signal.');
+  }
   if (res.status === 401) { location.href = '/login'; throw new ApiError('Please log in'); }
   if (res.status === 204) return null;
   const data = await res.json().catch(() => null);
@@ -123,6 +129,16 @@ function setText(s0) {
   if (s0.distance_km) parts.push(`${kg(s0.distance_km)} km`);
   if (s0.duration_sec) parts.push(s0.distance_km ? `in ${dur(s0.duration_sec)}` : dur(s0.duration_sec));
   return parts.join(' ') || '—';
+}
+// Photos and how-to steps (from the public-domain free-exercise-db), loaded once.
+let media = {};
+async function loadMedia() {
+  try { media = await (await fetch('/exercises/index.json')).json(); } catch { media = {}; }
+}
+function thumb(name) {
+  const m = media[name];
+  return m && m.images.length ? h('span', { class: 'ico thumb' }, h('img', { src: `/exercises/${m.images[0]}`, alt: '', loading: 'lazy' }))
+    : h('span', { class: 'ico' }, initials(name));
 }
 const initials = (name) => name.replace(/\(.*\)/, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
 
@@ -201,6 +217,7 @@ async function renderTrain() {
     [state.routines, st] = await Promise.all([api('/api/routines'), api('/api/stats')]);
   } catch (e) { fill(view, h('p', { class: 'empty' }, e.message)); return; }
   if (state.tab !== 'train' || state.draft) return;
+  if (state.routines.length) api(`/api/previous?ids=${routineIds()}`).catch(() => {});
   const nxt = nextRoutine();
   const thisWeek = st.weeks[st.weeks.length - 1];
   const parts = [];
@@ -245,12 +262,38 @@ async function renderTrain() {
 
 async function startRoutine(r) {
   if (state.draft && !confirm('You have a workout going. Throw it away and start this one?')) return;
-  const d = await run(() => api(`/api/routines/${r.id}/start`, { method: 'POST' }));
-  if (!d) return;
+  let d;
+  try {
+    d = await api(`/api/routines/${r.id}/start`, { method: 'POST' });
+  } catch (e) {
+    if (!(e instanceof OfflineError)) { toast(e.message); return; }
+    d = await offlineStart(r);
+  }
   history.replaceState(null, '', '/');
   setDraft(d);
   setTab('train');
 }
+// With no signal, start from the saved copy of the routine and last time's numbers (fetched earlier).
+async function offlineStart(r) {
+  let prev = {};
+  try { prev = await api(`/api/previous?ids=${routineIds()}`); } catch { /* no numbers from last time */ }
+  return { title: r.name, routine_id: r.id, started_at: localISO(), notes: '',
+    exercises: r.exercises.map((e) => {
+      const p = prev[e.exercise_id] || [];
+      return { exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: e.rest_sec ?? e.default_rest,
+        target_reps: e.reps, notes: e.notes, superset: e.superset, previous: p,
+        sets: Array.from({ length: e.sets || p.length || 3 }, (_, i) => blankSet(p[i] ? p[i].set_type : 'normal')) };
+    }) };
+}
+function routineIds() {
+  return [...new Set(state.routines.flatMap((r) => r.exercises.map((e) => e.exercise_id)))].sort((a, b) => a - b).join(',');
+}
+
+function warmCache() {
+  for (const u of ['/api/settings', '/api/me', '/api/exercises', '/api/routines', '/api/stats', '/api/draft']) fetch(u).catch(() => {});
+  api('/api/routines').then((rs) => { state.routines = rs; if (rs.length) fetch(`/api/previous?ids=${routineIds()}`).catch(() => {}); }).catch(() => {});
+}
+
 function startEmpty() {
   setDraft({ title: emptyTitle(), routine_id: null, started_at: localISO(), notes: '', exercises: [] });
   setTab('train');
@@ -328,7 +371,7 @@ function pickExercises(onDone, onCancel, already = []) {
       const cb = h('input', { type: 'checkbox', 'aria-label': e.name });
       cb.checked = picked.has(e.id);
       const row = h('label', { class: `ex-row${picked.has(e.id) ? ' picked' : ''}` },
-        h('span', { class: 'ico' }, initials(e.name)),
+        thumb(e.name),
         h('span', { class: 'txt' }, h('div', { class: 'name' }, e.name), h('div', { class: 'sub' }, `${e.muscle} · ${e.equipment}${e.times ? ` · done ${e.times}×` : ''}`)), cb);
       cb.addEventListener('change', () => {
         if (cb.checked) picked.add(e.id); else picked.delete(e.id);
@@ -393,7 +436,7 @@ function persist(now = false) {
 async function clearDraft() {
   state.draft = null;
   stopTimer();
-  try { localStorage.removeItem('kintore:draft'); } catch { /* */ }
+  try { localStorage.removeItem('kintore:draft'); localStorage.setItem('kintore:draft-cleared', String(Date.now())); } catch { /* */ }
   clearTimeout(saveTimer);
   await api('/api/draft', { method: 'DELETE' }).catch(() => {});
 }
@@ -535,7 +578,8 @@ function exerciseCard(e, ei, updateTotals) {
   const sub = [e.target_reps ? `Target ${e.target_reps} reps` : null, e.rest_sec ? `Rest ${dur(e.rest_sec)}` : 'Rest off'].filter(Boolean).join(' · ');
   const card = h('section', { class: `ex${e.superset ? ' ss' : ''}`, 'aria-label': e.name, style: e.superset ? `--ss:${ssColour(e.superset)}` : null },
     h('div', { class: 'ex-head' },
-      h('div', {}, h('h3', {}, e.superset ? h('span', { class: 'ss-tag' }, `Superset ${e.superset}`) : null, e.name), h('div', { class: 'sub' }, sub)),
+      h('div', {}, h('h3', {}, e.superset ? h('span', { class: 'ss-tag' }, `Superset ${e.superset}`) : null,
+        h('button', { class: 'ex-name', onclick: () => showExercise(e.exercise_id) }, e.name)), h('div', { class: 'sub' }, sub)),
       h('button', { class: 'icon-btn', 'aria-label': `${e.name} options`, onclick: () => exerciseMenu(e, ei) }, icon(ICONS.more))),
     note,
     h('table', { class: 'sets' },
@@ -712,6 +756,44 @@ function drawTimer() {
   timerTick = setInterval(upd, 250);
 }
 
+// ---------- Offline: workouts saved with no signal wait here and are sent later ----------
+
+function outbox() { try { return JSON.parse(localStorage.getItem('kintore:outbox') || '[]'); } catch { return []; } }
+function setOutbox(list) { try { localStorage.setItem('kintore:outbox', JSON.stringify(list)); } catch { /* */ } drawOffline(); }
+let syncing = false;
+async function syncOutbox() {
+  const list = outbox();
+  if (!list.length || syncing) return;
+  syncing = true;
+  let sent = 0;
+  try {
+    while (outbox().length) {
+      const item = outbox()[0];
+      try {
+        await api('/api/workouts', { method: 'POST', body: item });
+      } catch (e) {
+        if (e instanceof OfflineError) break;
+        toast(`Couldn't save "${item.title}": ${e.message}`);  // a real problem with it, so don't keep retrying
+      }
+      setOutbox(outbox().slice(1));
+      sent++;
+    }
+  } finally { syncing = false; }
+  if (sent && !outbox().length) { toast(`Back online: saved ${sent} workout${sent > 1 ? 's' : ''}.`); if (!state.draft) render(); }
+}
+function drawOffline() {
+  let bar = document.getElementById('offline');
+  const waiting = outbox().length;
+  if (navigator.onLine && !waiting) { if (bar) bar.remove(); return; }
+  if (!bar) { bar = h('div', { id: 'offline', class: 'offline', role: 'status' }); document.getElementById('top').after(bar); }
+  bar.textContent = !navigator.onLine
+    ? `No signal. Keep logging, it's saved on this phone.${waiting ? ` ${waiting} workout${waiting > 1 ? 's' : ''} waiting to upload.` : ''}`
+    : `${waiting} workout${waiting > 1 ? 's' : ''} waiting to upload…`;
+}
+window.addEventListener('online', () => { drawOffline(); syncOutbox(); });
+window.addEventListener('offline', drawOffline);
+setInterval(() => { if (outbox().length) syncOutbox(); }, 30000);
+
 // ---------- Finishing ----------
 
 function finishWorkout() {
@@ -738,9 +820,24 @@ function finishWorkout() {
         ended = localISO(new Date(new Date(started).getTime() + (+length.value || 60) * 60000));
       }
       const payload = { title: title.value, notes: notes.value, routine_id: d.routine_id, started_at: started, ended_at: ended, exercises, update_routine: upd.checked };
-      const w = await run(() => api(d.editing_id ? `/api/workouts/${d.editing_id}` : '/api/workouts', { method: d.editing_id ? 'PUT' : 'POST', body: payload }));
+      let w;
+      try {
+        w = await api(d.editing_id ? `/api/workouts/${d.editing_id}` : '/api/workouts', { method: d.editing_id ? 'PUT' : 'POST', body: payload });
+      } catch (e) {
+        ev.target.disabled = false;
+        if (e instanceof OfflineError && !d.editing_id) {
+          // No signal: keep it on the phone and send it when there is.
+          setOutbox([...outbox(), payload]);
+          await clearDraft();
+          closeSheet();
+          toast('No signal, so it\'s saved on this phone. It uploads by itself when you\'re back online.');
+          setTab('train');
+          return;
+        }
+        toast(e.message);
+        return;
+      }
       ev.target.disabled = false;
-      if (!w) return;
       const wasEdit = !!d.editing_id;
       await clearDraft();
       if (wasEdit) { closeSheet(); toast('Workout updated.'); setTab('history'); return; }
@@ -769,6 +866,45 @@ function prValue(key, v) {
   return `${kg(v)} kg`;
 }
 
+// ---------- Calendar ----------
+
+let calMonth = null;
+async function calendarCard() {
+  const box = h('div', { class: 'card cal-card' }, h('p', { class: 'hint' }, 'Loading calendar…'));
+  const draw = async () => {
+    const now = new Date();
+    calMonth = calMonth || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    let d;
+    try { d = await api(`/api/calendar?month=${calMonth}`); } catch (e) { fill(box, h('p', { class: 'hint' }, e.message)); return; }
+    const [y, m] = calMonth.split('-').map(Number);
+    const first = new Date(y, m - 1, 1), daysIn = new Date(y, m, 0).getDate();
+    const lead = (first.getDay() + 6) % 7;  // Monday first
+    const today = localISO().slice(0, 10);
+    const move = (by) => { const t = new Date(y, m - 1 + by, 1); calMonth = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}`; draw(); };
+    const cells = [];
+    for (let i = 0; i < lead; i++) cells.push(h('span', { class: 'cal-day empty' }));
+    for (let day = 1; day <= daysIn; day++) {
+      const iso = `${calMonth}-${String(day).padStart(2, '0')}`;
+      const ws = d.days[iso] || [];
+      cells.push(h('button', { class: `cal-day${ws.length ? ' has' : ''}${iso === today ? ' today' : ''}`, disabled: !ws.length,
+        'aria-label': `${day} ${MONTHS[m - 1]}${ws.length ? `: ${ws.map((w) => w.title).join(', ')}` : ''}`,
+        onclick: () => (ws.length === 1 ? showWorkout(ws[0].id) : openSheet(niceDate(iso),
+          ws.map((w) => h('button', { class: 'secondary', onclick: () => showWorkout(w.id) }, `${w.time} · ${w.title}`)))) },
+      String(day), ws.length > 1 ? h('span', { class: 'cal-n' }, String(ws.length)) : null));
+    }
+    const isNow = calMonth === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    fill(box,
+      h('div', { class: 'row between' },
+        h('button', { class: 'icon-btn', 'aria-label': 'Previous month', onclick: () => move(-1) }, '‹'),
+        h('div', { style: 'text-align:center' }, h('b', {}, `${['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][m - 1]} ${y}`),
+          h('div', { class: 'small muted' }, `${d.workouts} workout${d.workouts === 1 ? '' : 's'}`)),
+        h('button', { class: 'icon-btn', 'aria-label': 'Next month', disabled: isNow, onclick: () => move(1) }, '›')),
+      h('div', { class: 'cal' }, ['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((x) => h('span', { class: 'cal-head' }, x)), cells));
+  };
+  draw();
+  return box;
+}
+
 // ---------- History ----------
 
 async function renderHistory(more = false) {
@@ -785,7 +921,7 @@ async function renderHistory(more = false) {
       h('button', { class: 'secondary', onclick: openSettings }, 'Import from Hevy'));
     return;
   }
-  const parts = [];
+  const parts = [await calendarCard()];
   let month = '';
   for (const w of state.history) {
     const m = `${MONTHS[+w.started_at.slice(5, 7) - 1]} ${w.started_at.slice(0, 4)}`;
@@ -909,7 +1045,7 @@ function renderExercises() {
     const term = state.exFilter.q.trim().toLowerCase(), m = state.exFilter.muscle;
     const found = state.exercises.filter((e) => (m === 'All' || (m === 'Done before' ? e.times > 0 : e.muscle === m)) && (!term || e.name.toLowerCase().includes(term)));
     fill(list, ...found.map((e) => h('button', { class: 'ex-row', onclick: () => showExercise(e.id) },
-      h('span', { class: 'ico' }, initials(e.name)),
+      thumb(e.name),
       h('span', { class: 'txt' }, h('div', { class: 'name' }, e.name),
         h('div', { class: 'sub' }, `${e.muscle} · ${e.equipment}${e.times ? ` · ${e.times} workout${e.times > 1 ? 's' : ''}, last ${niceDate(e.last_done)}` : ''}`)))));
     if (!found.length) list.append(h('div', { class: 'empty' }, 'Nothing matches.'));
@@ -975,8 +1111,25 @@ async function showExercise(id) {
   draw();
   const recs = Object.entries(d.records);
   const form = exerciseForm(ex);
+  const m = media[ex.name];
+  let howto = null;
+  if (m) {
+    // The two photos are the start and end of the movement, so swap between them like a slow animation.
+    const img = h('img', { src: `/exercises/${m.images[0]}`, alt: `${ex.name}, start and end positions` });
+    let i = 0;
+    const flip = m.images.length > 1 ? setInterval(() => {
+      if (!document.body.contains(img)) { clearInterval(flip); return; }
+      i = 1 - i; img.src = `/exercises/${m.images[i]}`;
+    }, 1200) : null;
+    howto = h('div', { class: 'howto' }, h('div', { class: 'howto-img' }, img),
+      h('details', { open: d.sessions.length ? null : true }, h('summary', {}, 'How to do it'),
+        h('ol', {}, m.steps.map((t) => h('li', {}, t))),
+        m.also.length ? h('p', { class: 'hint' }, `Also works: ${m.also.join(', ')}.`) : null,
+        h('p', { class: 'hint small' }, 'Photos and steps: free-exercise-db (public domain).')));
+  }
   openSheet(ex.name,
     h('div', { class: 'small muted' }, `${ex.muscle} · ${ex.equipment} · ${d.sessions.length} workout${d.sessions.length === 1 ? '' : 's'}`),
+    howto,
     d.sessions.length ? [seg, h('div', { class: 'card', style: 'padding:10px' }, chartBox), rangeSeg] : h('p', { class: 'empty' }, 'Not done yet. Records and graphs show up after your first workout with it.'),
     recs.length ? [h('div', { class: 'section-title' }, 'Records'),
       h('div', { class: 'records' }, recs.map(([k, r]) => h('div', { class: 'record' }, h('div', { class: 'k' }, r.name), h('div', { class: 'v' }, prValue(k, r.value)), h('div', { class: 'd' }, niceDate(r.date)))))] : null,
@@ -1361,7 +1514,11 @@ async function openSettings() {
     h('div', { class: 'section-title' }, 'Appearance'), field('Theme', theme),
     h('div', { class: 'section-title' }, 'Your data'),
     h('a', { class: 'secondary', href: '/api/export.csv', style: 'display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--ink)' }, 'Download everything (Hevy-style CSV)'),
-    h('button', { class: 'secondary', onclick: async () => { await api('/api/logout', { method: 'POST' }); location.href = '/login'; } }, 'Log out'),
+    h('button', { class: 'secondary', onclick: async () => {
+      await api('/api/logout', { method: 'POST' });
+      try { for (const k of await caches.keys()) if (k.endsWith('-data')) await caches.delete(k); } catch { /* */ }
+      location.href = '/login';
+    } }, 'Log out'),
     h('p', { class: 'hint' }, `Version ${st.version || 'unknown'}. Updates with Yotei's nightly update.`));
 }
 document.getElementById('settings-btn').addEventListener('click', openSettings);
@@ -1375,14 +1532,26 @@ function setHubLink() {
 window.addEventListener('scroll', () => document.getElementById('top').classList.toggle('scrolled', window.scrollY > 4), { passive: true });
 
 async function boot() {
+  loadMedia().then(() => { if (state.tab === 'exercises') render(); });
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    // The first time, the page loaded before the offline helper was running, so fetch the basics
+    // again through it so they're saved for the gym.
+    if (!navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', warmCache, { once: true });
+  }
+  drawOffline();
+  await syncOutbox();
   try {
     const [st, server, who] = await Promise.all([api('/api/settings'), api('/api/draft'), api('/api/me'), loadExercises()]);
     state.settings = st; state.me = who;
     let local = null;
     try { local = JSON.parse(localStorage.getItem('kintore:draft') || 'null'); } catch { /* */ }
     // Carry on with whichever copy of the workout in progress is newer (this phone's or the server's).
-    state.draft = local && (!server || (local.saved_at || 0) >= (server.saved_at || 0)) ? local : server;
-    if (state.draft && server !== state.draft) persist(true);
+    let cleared = 0;
+    try { cleared = +localStorage.getItem('kintore:draft-cleared') || 0; } catch { /* */ }
+    const srv = server && (server.saved_at || 0) > cleared ? server : null;  // not one already finished or thrown away here
+    state.draft = local && (!srv || (local.saved_at || 0) >= (srv.saved_at || 0)) ? local : srv;
+    if (state.draft && srv !== state.draft) persist(true);
   } catch (e) { toast(e.message); }
   setHubLink();
   setTab('train');

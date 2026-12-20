@@ -10,6 +10,9 @@ A free, private gym tracker in the style of Hevy, with everything Hevy charges P
 - **Graphs.** Unlimited history: 1RM, heaviest, volume and reps over 3 months, a year or all time. Also workouts a week and a week streak.
 - **Body.** Weight, body fat and tape measurements with graphs. Progress photos too: they're shrunk, location data is removed, they're kept on the server behind the login, and you can compare two side by side.
 - **Hevy import.** In Hevy, export your workouts as CSV and pick the file in Settings. Running it again only adds new workouts. You can export everything back out in the same format.
+- **Works with no signal.** Open the app from your home screen on the secure (https) address and it works in a gym with no signal: start a routine (last time's numbers included), log sets, finish. Finished workouts wait on the phone and upload by themselves when you're back online.
+- **Exercise photos and how-to steps** for the whole built-in library, from [free-exercise-db](https://github.com/yuhonas/free-exercise-db) (public domain). Rebuild with `tools/exercise_media.py`.
+- **Calendar** in History: the days you trained each month. Tap a day to open that workout.
 - **Supersets.** Link exercises in a routine or mid-workout. The rest timer waits until you've done the last exercise in the superset.
 - **Muscle heatmap.** A front and back body showing how many sets each muscle got in the last 7 days.
 - **Yearly recap.** Workouts, hours, tonnes lifted, PRs, longest streak, favourite day, biggest gains, most-done exercises.

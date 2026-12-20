@@ -1069,6 +1069,25 @@ def stats():
                     "first_year": int(first[:4]) if first else None})
 
 
+# ---------- Calendar ----------
+
+@app.get("/api/calendar")
+def calendar():
+    """Your workouts in a month, by day (?month=YYYY-MM)."""
+    month = request.args.get("month") or now_local().strftime("%Y-%m")
+    try:
+        first = datetime.strptime(month, "%Y-%m")
+    except ValueError:
+        return bad("month must be YYYY-MM")
+    nxt = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+    days = {}
+    for w in db.get_db().execute(
+            "SELECT id, title, started_at, ended_at FROM workouts WHERE user_id = ? AND started_at >= ? AND started_at < ? ORDER BY started_at",
+            (me(), first.strftime("%Y-%m-%d"), nxt.strftime("%Y-%m-%d"))):
+        days.setdefault(w["started_at"][:10], []).append({"id": w["id"], "title": w["title"], "time": w["started_at"][11:16]})
+    return jsonify({"month": month, "days": days, "workouts": sum(len(v) for v in days.values())})
+
+
 # ---------- Yearly recap ----------
 
 @app.get("/api/recap")
