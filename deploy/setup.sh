@@ -5,7 +5,7 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PORT="${PORT:-5060}"
+PORT="${PORT:-5070}"   # not 5060: browsers refuse that port (it's for phone calls)
 RUN_USER="$(whoami)"
 YOTEI_DIR="${YOTEI_DIR:-$HOME/Yotei}"
 ENV="$APP_DIR/.env"
@@ -50,7 +50,11 @@ if [ -f "$YOTEI_DIR/.env" ]; then
   if [ -f "$YOTEI_DIR/backend/yotei.db" ]; then
     python3 - "$YOTEI_DIR/backend/yotei.db" "http://$HOST:$PORT" <<'PY'
 import sqlite3, sys
-c = sqlite3.connect(sys.argv[1]); c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('kintore_url', ?)", (sys.argv[2],)); c.commit()
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('kintore_url', ?)", (sys.argv[2],))
+# Port 5060 was the first choice, but browsers block it, so move anything still pointing there.
+c.execute("UPDATE settings SET value = ? WHERE key = 'kintore_url' AND value LIKE '%:5060%'", (sys.argv[2],))
+c.commit()
 PY
   fi
   echo "Linked to Yotei."
@@ -91,15 +95,19 @@ LINE="40 3 * * * bash $APP_DIR/deploy/backup.sh >/dev/null 2>&1"
 EXISTING="$(crontab -l 2>/dev/null | grep -v 'Kintore/deploy/backup.sh' | grep -v "$APP_DIR/deploy/backup.sh" || true)"
 printf '%s\n%s\n' "$EXISTING" "$LINE" | sed '/^$/d' | crontab -
 
-# Add a tile to the hub if it's there and doesn't have one yet.
-if [ -f "$HOME/hub/apps.json" ] && ! grep -q '"Kintore"' "$HOME/hub/apps.json"; then
+# Add (or correct) Kintore's tile on the hub.
+if [ -f "$HOME/hub/apps.json" ]; then
   python3 - "$HOME/hub/apps.json" "http://$HOST:$PORT" "https://$HOST:8445" <<'PY'
 import json, sys
 p = sys.argv[1]; apps = json.load(open(p))
-apps.append({"name": "Kintore", "description": "Gym: routines, PRs and progress", "url": sys.argv[2], "https_url": sys.argv[3], "icon": "筋", "color": "#C2410C"})
+tile = next((a for a in apps if a.get("name") == "Kintore"), None)
+if tile is None:
+    tile = {"name": "Kintore", "description": "Gym: routines, PRs and progress", "icon": "筋", "color": "#C2410C"}
+    apps.append(tile)
+tile["url"], tile["https_url"] = sys.argv[2], sys.argv[3]
 json.dump(apps, open(p, "w"), indent=2, ensure_ascii=False)
 PY
-  echo "Added Kintore to the hub."
+  echo "Kintore is on the hub."
 fi
 
 sleep 2

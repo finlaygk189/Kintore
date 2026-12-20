@@ -21,7 +21,7 @@ cd ~ && git clone https://github.com/finlaygk189/Kintore.git
 cd Kintore && bash deploy/setup.sh
 ```
 
-It uses Yotei's password, links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5060. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update (and its Update now button) keeps it up to date.
+It uses Yotei's password, links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5070. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update (and its Update now button) keeps it up to date.
 
 On a PC, for trying things out:
 
@@ -29,7 +29,7 @@ On a PC, for trying things out:
 cd backend
 python -m venv .venv && .venv\Scripts\activate   # Windows (source .venv/bin/activate elsewhere)
 pip install -r requirements.txt
-flask seed && flask run    # http://localhost:5060
+flask seed && flask run    # http://localhost:5070
 ```
 
 Flask + SQLite back end, plain JavaScript front end with no build step. Your data (`kintore.db`, `photos/`) and `.env` never go into git.
