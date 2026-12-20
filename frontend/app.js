@@ -136,6 +136,7 @@ const state = {
   draft: null,
   history: [], historyTotal: 0,
   exFilter: { q: '', muscle: 'All' },
+  me: null, socialView: 'feed',
 };
 const view = document.getElementById('view');
 
@@ -144,7 +145,7 @@ function setTab(tab) {
   for (const b of document.querySelectorAll('.tabbar button')) {
     if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   }
-  document.getElementById('title').textContent = { train: state.draft ? (state.draft.editing_id ? 'Edit workout' : 'Workout') : 'Train', history: 'History', exercises: 'Exercises', body: 'Body' }[tab];
+  document.getElementById('title').textContent = { train: state.draft ? (state.draft.editing_id ? 'Edit workout' : 'Workout') : 'Train', history: 'History', social: 'Social', exercises: 'Exercises', body: 'Body' }[tab];
   window.scrollTo(0, 0);
   render();
 }
@@ -153,6 +154,7 @@ for (const b of document.querySelectorAll('.tabbar button')) b.addEventListener(
 function render() {
   if (state.tab === 'train') return state.draft ? renderLogger() : renderTrain();
   if (state.tab === 'history') return renderHistory();
+  if (state.tab === 'social') return renderSocial();
   if (state.tab === 'exercises') return renderExercises();
   if (state.tab === 'body') return renderBody();
   return undefined;
@@ -220,6 +222,12 @@ async function renderTrain() {
       h('div', { class: 'small muted', style: 'margin-bottom:4px' }, 'Workouts a week, last 12 weeks'),
       barChart(st.weeks.map((w) => w.workouts), st.weeks.map((w, i) => (i % 3 === 0 ? `${+w.week.slice(8)} ${MONTHS[+w.week.slice(5, 7) - 1]}` : '')), { showValues: true, label: 'Workouts per week' })));
 
+  parts.push(h('div', { class: 'section-title' }, 'Muscles trained, last 7 days'), heatmap(st.muscles_7d));
+  const year = new Date().getFullYear();
+  if (st.total_workouts) {
+    parts.push(h('button', { class: 'secondary', style: 'margin-top:10px', onclick: () => showRecap(new Date().getMonth() < 1 ? year - 1 : year, st.first_year) },
+      `Your ${new Date().getMonth() < 1 ? year - 1 : year} in Kintore`));
+  }
   parts.push(h('div', { class: 'row between', style: 'margin:22px 2px 8px' },
     h('div', { class: 'section-title', style: 'margin:0' }, 'Routines'),
     h('button', { class: 'link', onclick: () => editRoutine(null) }, '+ New routine')));
@@ -257,7 +265,7 @@ function emptyTitle() {
 
 function editRoutine(r) {
   const work = { id: r ? r.id : null, name: r ? r.name : '', notes: r ? r.notes || '' : '',
-    exercises: r ? r.exercises.map((e) => ({ exercise_id: e.exercise_id, name: e.name, sets: e.sets, reps: e.reps || '', rest_sec: e.rest_sec })) : [] };
+    exercises: r ? r.exercises.map((e) => ({ exercise_id: e.exercise_id, name: e.name, sets: e.sets, reps: e.reps || '', rest_sec: e.rest_sec, superset: e.superset })) : [] };
   showRoutineEditor(work);
 }
 function showRoutineEditor(work) {
@@ -276,7 +284,10 @@ function showRoutineEditor(work) {
             h('button', { class: 'link', 'aria-label': 'Move up', disabled: i === 0, onclick: () => { work.exercises.splice(i - 1, 0, work.exercises.splice(i, 1)[0]); draw(); } }, '↑'),
             h('button', { class: 'link', 'aria-label': 'Move down', disabled: i === work.exercises.length - 1, onclick: () => { work.exercises.splice(i + 1, 0, work.exercises.splice(i, 1)[0]); draw(); } }, '↓'),
             h('button', { class: 'link', style: 'color:var(--danger)', onclick: () => { work.exercises.splice(i, 1); draw(); } }, 'Remove'))),
-        h('div', { class: 'row', style: 'margin-top:6px' }, h('span', { class: 'small muted' }, 'Sets'), sets, h('span', { class: 'small muted' }, 'Reps'), reps));
+        e.superset ? h('div', { class: 'small', style: `color:${ssColour(e.superset)};font-weight:700` }, `Superset ${e.superset}`) : null,
+        h('div', { class: 'row', style: 'margin-top:6px' }, h('span', { class: 'small muted' }, 'Sets'), sets, h('span', { class: 'small muted' }, 'Reps'), reps,
+          e.superset || i < work.exercises.length - 1 ? h('button', { class: 'link', style: 'margin-left:auto', onclick: () => { toggleSuperset(work.exercises, i); draw(); } },
+            e.superset ? 'Unlink' : 'Superset ↓') : null));
     }));
     if (!work.exercises.length) list.append(h('p', { class: 'empty' }, 'No exercises yet.'));
   };
@@ -503,7 +514,12 @@ function exerciseCard(e, ei, updateTotals) {
             const hasNumbers = kind === 'duration' ? x.duration_sec : kind === 'distance' ? (x.distance_km || x.duration_sec) : x.reps;
             if (!hasNumbers) { toast(kind === 'duration' ? 'Enter a time first.' : kind === 'distance' ? 'Enter a distance or time first.' : 'Enter the reps first.'); return; }
             x.done = true;
-            if (!d.editing_id && e.rest_sec > 0) startTimer(e.rest_sec, e.name);
+            if (!d.editing_id && e.rest_sec > 0) {
+              // In a superset, go straight to the next exercise; rest after the last one.
+              const group = e.superset ? d.exercises.filter((o) => o.superset === e.superset) : [e];
+              if (group[group.length - 1] === e) startTimer(e.rest_sec, e.superset ? `Superset ${e.superset}` : e.name);
+              else toast(`Now ${group[group.indexOf(e) + 1].name}`);
+            }
             if (navigator.vibrate) navigator.vibrate(15);
           } else {
             x.done = false;
@@ -517,9 +533,9 @@ function exerciseCard(e, ei, updateTotals) {
   const note = h('input', { class: 'ex-note', type: 'text', value: e.notes || '', placeholder: 'Add a note (seat height, grip…)', 'aria-label': `${e.name} note`, maxlength: 300 });
   note.addEventListener('input', () => { e.notes = note.value; persist(); });
   const sub = [e.target_reps ? `Target ${e.target_reps} reps` : null, e.rest_sec ? `Rest ${dur(e.rest_sec)}` : 'Rest off'].filter(Boolean).join(' · ');
-  return h('section', { class: 'ex', 'aria-label': e.name },
+  const card = h('section', { class: `ex${e.superset ? ' ss' : ''}`, 'aria-label': e.name, style: e.superset ? `--ss:${ssColour(e.superset)}` : null },
     h('div', { class: 'ex-head' },
-      h('div', {}, h('h3', {}, e.name), h('div', { class: 'sub' }, sub)),
+      h('div', {}, h('h3', {}, e.superset ? h('span', { class: 'ss-tag' }, `Superset ${e.superset}`) : null, e.name), h('div', { class: 'sub' }, sub)),
       h('button', { class: 'icon-btn', 'aria-label': `${e.name} options`, onclick: () => exerciseMenu(e, ei) }, icon(ICONS.more))),
     note,
     h('table', { class: 'sets' },
@@ -531,6 +547,27 @@ function exerciseCard(e, ei, updateTotals) {
       if (last) for (const k of ['weight_kg', 'reps', 'distance_km', 'duration_sec']) ns[k] = last[k];
       e.sets.push(ns); persist(); draw();
     } }, '+ Add set'));
+  return card;
+}
+const SS_COLOURS = ['#6B44C4', '#0E7490', '#B45309', '#BE185D', '#15803D'];
+function ssColour(letter) { return SS_COLOURS[('ABCDEFGHIJ'.indexOf(letter) + 10) % SS_COLOURS.length]; }
+function nextSupersetLetter(list) {
+  const used = new Set(list.map((x) => x.superset).filter(Boolean));
+  return 'ABCDEFGHIJ'.split('').find((l) => !used.has(l)) || 'A';
+}
+// Join exercise i with the one after it (or take it out of its superset).
+function toggleSuperset(list, i) {
+  const e = list[i], next = list[i + 1];
+  if (e.superset) {
+    const letter = e.superset;
+    e.superset = null;
+    const left = list.filter((x) => x.superset === letter);
+    if (left.length === 1) left[0].superset = null;
+    return;
+  }
+  if (!next) return;
+  const letter = next.superset || nextSupersetLetter(list);
+  e.superset = letter; next.superset = letter;
 }
 
 function setMenu(e, si, redraw) {
@@ -548,6 +585,10 @@ function exerciseMenu(e, ei) {
   rest.addEventListener('change', () => { e.rest_sec = +rest.value; persist(); renderLogger(); });
   openSheet(e.name,
     field('Rest timer', rest),
+    e.superset ? h('button', { class: 'secondary', onclick: () => { toggleSuperset(d.exercises, ei); persist(); closeSheet(); renderLogger(); } }, `Take out of superset ${e.superset}`)
+      : ei < d.exercises.length - 1 ? h('button', { class: 'secondary', onclick: () => { toggleSuperset(d.exercises, ei); persist(); closeSheet(); renderLogger(); } },
+        `Superset with ${d.exercises[ei + 1].name.replace(/ \(.*\)/, '')}`) : null,
+    e.superset ? h('p', { class: 'hint' }, 'In a superset you do one set of each exercise back to back. The rest timer starts after the last one.') : null,
     e.kind === 'weight' ? h('button', { class: 'secondary', onclick: () => plateSheet(lastWeight(e)) }, 'Plate maths') : null,
     h('button', { class: 'secondary', onclick: () => showExercise(e.exercise_id) }, 'History and records'),
     h('button', { class: 'secondary', onclick: () => pickExercises(async (ids) => {
@@ -750,7 +791,9 @@ async function renderHistory(more = false) {
     const m = `${MONTHS[+w.started_at.slice(5, 7) - 1]} ${w.started_at.slice(0, 4)}`;
     if (m !== month) { month = m; parts.push(h('div', { class: 'month' }, m)); }
     parts.push(h('button', { class: 'workout', style: 'margin-bottom:8px', onclick: () => showWorkout(w.id) },
-      h('div', { class: 'row between' }, h('h3', {}, w.title), w.prs ? h('span', { class: 'pill pr' }, `🏆 ${w.prs}`) : null),
+      h('div', { class: 'row between' }, h('h3', {}, w.title), h('span', { class: 'row', style: 'gap:4px' },
+        w.prs ? h('span', { class: 'pill pr' }, `🏆 ${w.prs}`) : null,
+        w.likes ? h('span', { class: 'pill' }, `♥ ${w.likes}`) : null, w.comment_count ? h('span', { class: 'pill' }, `💬 ${w.comment_count}`) : null)),
       h('div', { class: 'meta' }, h('span', {}, niceDate(w.started_at)), h('span', {}, mins(w.duration_min)),
         w.volume_kg ? h('span', {}, `${w.volume_kg.toLocaleString()} kg`) : null, h('span', {}, `${w.set_count} sets`)),
       h('ul', {}, w.exercises.slice(0, 5).map((e) => h('li', {}, `${e.sets.filter((x) => x.set_type !== 'warmup').length} × ${e.name}`)),
@@ -772,13 +815,14 @@ async function showWorkout(id) {
   if (!w) return;
   const prBy = {};
   for (const p of w.prs) (prBy[p.exercise] = prBy[p.exercise] || []).push(p);
-  openSheet(w.title,
+  openSheet(w.mine ? w.title : `${w.user_name}: ${w.title}`,
     h('div', { class: 'meta muted small' }, `${niceDate(w.started_at)} at ${w.started_at.slice(11, 16)} · ${mins(w.duration_min)} · ${w.volume_kg.toLocaleString()} kg · ${w.set_count} sets${w.source === 'hevy' ? ' · from Hevy' : ''}`),
     w.notes ? h('p', { style: 'margin:0' }, w.notes) : null,
     w.exercises.map((e) => {
       let n = 0;
       return h('div', { class: 'detail-ex' },
         h('h4', {}, h('button', { class: 'link', style: 'padding:0;min-height:0;font-size:15px', onclick: () => showExercise(e.exercise_id) }, e.name)),
+        e.superset ? h('span', { class: 'ss-tag', style: `--ss:${ssColour(e.superset)}` }, `Superset ${e.superset}`) : null,
         e.notes ? h('p', { class: 'hint', style: 'margin-bottom:4px' }, e.notes) : null,
         e.sets.map((x) => {
           if (x.set_type !== 'warmup') n++;
@@ -787,18 +831,50 @@ async function showWorkout(id) {
         }),
         (prBy[e.name] || []).map((p) => h('span', { class: 'pill pr', style: 'margin:4px 4px 0 0' }, `🏆 ${p.record}`)));
     }),
-    h('button', { class: 'primary', onclick: () => repeatWorkout(w) }, 'Do this workout again'),
-    h('div', { class: 'btn-row' },
-      h('button', { class: 'secondary', onclick: () => editWorkout(w) }, 'Edit'),
+    socialBlock(w),
+    h('button', { class: 'primary', onclick: () => repeatWorkout(w) }, w.mine ? 'Do this workout again' : 'Do this workout'),
+    h('div', { class: w.mine ? 'btn-row' : '' },
+      w.mine ? h('button', { class: 'secondary', onclick: () => editWorkout(w) }, 'Edit') : null,
       h('button', { class: 'secondary', onclick: async () => {
         const name = prompt('Name for the new routine', w.title);
         if (!name) return;
-        if (await run(() => api(`/api/workouts/${w.id}/routine`, { method: 'POST', body: { name } }), 'Saved as a routine.')) closeSheet();
-      } }, 'Save as routine')),
-    h('button', { class: 'danger', onclick: async () => {
+        if (await run(() => api(`/api/workouts/${w.id}/routine`, { method: 'POST', body: { name } }), 'Saved to your routines.')) closeSheet();
+      } }, w.mine ? 'Save as routine' : 'Save as my routine')),
+    w.mine ? h('button', { class: 'danger', onclick: async () => {
       if (!confirm('Delete this workout for good?')) return;
       if (await run(() => api(`/api/workouts/${w.id}`, { method: 'DELETE' }), 'Workout deleted.') !== undefined) { closeSheet(); renderHistory(); }
-    } }, 'Delete workout'));
+    } }, 'Delete workout') : null);
+}
+
+// Likes and comments under a workout.
+function socialBlock(w) {
+  const box = h('div', { class: 'stack', style: 'border-top:1px solid var(--line);padding-top:10px' });
+  const draw = () => {
+    const likeBtn = h('button', { class: 'secondary', 'aria-pressed': String(w.liked), style: w.liked ? 'background:var(--accent-soft);color:var(--accent-text);border-color:transparent' : null,
+      onclick: async () => {
+        const r = await run(() => api(`/api/workouts/${w.id}/like`, { method: w.liked ? 'DELETE' : 'PUT' }));
+        if (!r) return;
+        w.liked = r.liked; w.likes = r.likes;
+        w.liked_by = r.liked ? [...new Set([...(w.liked_by || []), state.me.display_name])] : (w.liked_by || []).filter((n) => n !== state.me.display_name);
+        draw();
+      } }, `${w.liked ? '♥' : '♡'} ${w.liked ? 'Liked' : 'Like'}${w.likes ? ` · ${w.likes}` : ''}`);
+    const input = h('input', { class: 'search', type: 'text', placeholder: 'Add a comment', maxlength: 500, 'aria-label': 'Comment' });
+    const send = async () => {
+      if (!input.value.trim()) return;
+      const r = await run(() => api(`/api/workouts/${w.id}/comments`, { method: 'POST', body: { text: input.value } }));
+      if (r) { w.comments = r.comments; w.comment_count = r.comment_count; draw(); }
+    };
+    input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') send(); });
+    fill(box, likeBtn,
+      w.liked_by && w.liked_by.length ? h('div', { class: 'small muted' }, `Liked by ${w.liked_by.join(', ')}`) : null,
+      (w.comments || []).map((c) => h('div', { class: 'comment' }, h('b', {}, c.user_name), c.text,
+        c.can_delete ? h('button', { class: 'del', 'aria-label': 'Delete comment', onclick: async () => {
+          if (await run(() => api(`/api/comments/${c.id}`, { method: 'DELETE' })) !== undefined) { w.comments = w.comments.filter((x) => x !== c); draw(); }
+        } }, '✕') : null)),
+      h('div', { class: 'copy-box' }, input, h('button', { class: 'primary', onclick: send }, 'Send')));
+  };
+  draw();
+  return box;
 }
 
 async function repeatWorkout(w) {
@@ -808,7 +884,7 @@ async function repeatWorkout(w) {
   setDraft({ title: w.title, routine_id: w.routine_id, started_at: localISO(), notes: '',
     exercises: w.exercises.map((e) => {
       const ex = exById(e.exercise_id) || {};
-      return { exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: ex.rest_sec ?? 90, target_reps: null, notes: e.notes || '',
+      return { exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: ex.rest_sec ?? 90, target_reps: null, notes: e.notes || '', superset: e.superset,
         previous: prev[e.exercise_id] || [], sets: e.sets.map((x) => blankSet(x.set_type)) };
     }) });
   closeSheet(); setTab('train');
@@ -816,7 +892,7 @@ async function repeatWorkout(w) {
 function editWorkout(w) {
   if (state.draft && !confirm('You have a workout going. Throw it away to edit this one?')) return;
   setDraft({ editing_id: w.id, title: w.title, routine_id: w.routine_id, started_at: w.started_at, duration_min: w.duration_min, notes: w.notes || '',
-    exercises: w.exercises.map((e) => ({ exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: 0, target_reps: null,
+    exercises: w.exercises.map((e) => ({ exercise_id: e.exercise_id, name: e.name, kind: e.kind, muscle: e.muscle, rest_sec: 0, target_reps: null, superset: e.superset,
       notes: e.notes || '', previous: [], sets: e.sets.map((x) => ({ ...x, done: true })) })) });
   closeSheet(); setTab('train');
 }
@@ -1023,6 +1099,181 @@ function photoSheet(p) {
     } }, 'Delete photo'));
 }
 
+
+// ---------- Social ----------
+
+function ago(iso) {
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (mins < 60) return mins <= 1 ? 'just now' : `${mins} min ago`;
+  if (mins < 24 * 60) return `${Math.round(mins / 60)}h ago`;
+  if (mins < 7 * 24 * 60) return `${Math.round(mins / 1440)}d ago`;
+  return niceDate(iso);
+}
+const avatar = (name) => h('span', { class: 'avatar', 'aria-hidden': 'true' }, (name || '?').trim().charAt(0).toUpperCase());
+
+function postCard(w) {
+  const best = w.exercises.slice(0, 4).map((e) => {
+    const top = [...e.sets].filter((x) => x.set_type !== 'warmup').sort((a, b) => (b.weight_kg || 0) - (a.weight_kg || 0))[0] || e.sets[0];
+    return h('li', {}, `${e.sets.filter((x) => x.set_type !== 'warmup').length} × ${e.name.replace(/ \(.*\)/, '')}`, h('span', { class: 'muted' }, ` · ${setText(top)}`));
+  });
+  const likeBtn = h('button', { 'aria-pressed': String(w.liked), onclick: async () => {
+    const r = await run(() => api(`/api/workouts/${w.id}/like`, { method: w.liked ? 'DELETE' : 'PUT' }));
+    if (!r) return;
+    w.liked = r.liked; w.likes = r.likes;
+    likeBtn.setAttribute('aria-pressed', String(w.liked));
+    likeBtn.textContent = `${w.liked ? '♥' : '♡'} ${w.likes || 'Like'}`;
+  } }, `${w.liked ? '♥' : '♡'} ${w.likes || 'Like'}`);
+  return h('article', { class: 'post' },
+    h('div', { class: 'post-head' }, avatar(w.user_name),
+      h('div', {}, h('div', { class: 'who' }, w.mine ? `${w.user_name} (you)` : w.user_name), h('div', { class: 'when' }, ago(w.ended_at)))),
+    h('button', { class: 'open', onclick: () => showWorkout(w.id) },
+      h('h3', {}, w.title),
+      h('div', { class: 'meta muted small', style: 'display:flex;gap:12px;flex-wrap:wrap' }, h('span', {}, mins(w.duration_min)),
+        w.volume_kg ? h('span', {}, `${w.volume_kg.toLocaleString()} kg`) : null, h('span', {}, `${w.set_count} sets`)),
+      h('ul', { style: 'margin:0;padding:0;list-style:none;font-size:14px;display:flex;flex-direction:column;gap:2px' }, best,
+        w.exercises.length > 4 ? h('li', { class: 'muted' }, `+ ${w.exercises.length - 4} more`) : null),
+      w.prs.length ? h('div', { class: 'row', style: 'flex-wrap:wrap;gap:4px' },
+        w.prs.slice(0, 3).map((p) => h('span', { class: 'pill pr' }, `🏆 ${p.exercise.replace(/ \(.*\)/, '')}: ${prValue(p.key, p.value)}`))) : null),
+    w.comments.length ? h('div', { class: 'stack', style: 'gap:4px' }, w.comments.map((c) => h('div', { class: 'comment' }, h('b', {}, c.user_name), c.text))) : null,
+    h('div', { class: 'post-actions' }, likeBtn,
+      h('button', { onclick: () => showWorkout(w.id) }, `💬 ${w.comment_count || 'Comment'}`)));
+}
+
+async function renderSocial(more = false) {
+  const seg = h('div', { class: 'seg', style: 'margin-bottom:12px' },
+    [['feed', 'Feed'], ['people', 'People']].map(([k, l]) => h('button', { 'aria-pressed': String(state.socialView === k),
+      onclick: () => { state.socialView = k; renderSocial(); } }, l)));
+  if (state.socialView === 'people') {
+    fill(view, seg, h('p', { class: 'empty' }, 'Loading…'));
+    let ppl;
+    try { ppl = await api('/api/people'); } catch (e) { fill(view, seg, h('p', { class: 'empty' }, e.message)); return; }
+    if (state.tab !== 'social') return;
+    fill(view, seg, h('div', { class: 'ex-list' }, ppl.map((u) => h('button', { class: 'person', onclick: () => showPerson(u.id) }, avatar(u.display_name),
+      h('span', { class: 'txt' }, h('div', { class: 'name', style: 'font-weight:700' }, u.me ? `${u.display_name} (you)` : u.display_name),
+        h('div', { class: 'small muted' }, `${u.this_week} this week · ${u.workouts} in total${u.last_workout ? ` · last ${ago(u.last_workout)}` : ''}`))))),
+    ppl.length < 2 ? h('p', { class: 'hint', style: 'margin:12px 2px' }, state.me && state.me.is_admin
+      ? 'Just you so far. Invite mates from Settings › People; they need to be on your Tailscale.'
+      : 'Just you so far.') : null);
+    return;
+  }
+  if (!more) {
+    fill(view, seg, h('p', { class: 'empty' }, 'Loading…'));
+    try { state.feed = (await api('/api/feed?limit=15')).workouts; } catch (e) { fill(view, seg, h('p', { class: 'empty' }, e.message)); return; }
+  }
+  if (state.tab !== 'social') return;
+  if (!state.feed.length) { fill(view, seg, h('p', { class: 'empty' }, 'No workouts yet. Finished workouts from you and your mates show up here.')); return; }
+  fill(view, seg, state.feed.map(postCard),
+    state.feed.length % 15 === 0 ? h('button', { class: 'secondary', onclick: async (ev) => {
+      ev.target.disabled = true;
+      const r = await run(() => api(`/api/feed?limit=15&before=${encodeURIComponent(state.feed[state.feed.length - 1].started_at)}`));
+      if (r) { state.feed.push(...r.workouts); renderSocial(true); }
+    } }, 'Show more') : null);
+}
+
+async function showPerson(uid) {
+  const u = await run(() => api(`/api/people/${uid}`));
+  if (!u) return;
+  openSheet(u.me ? `${u.display_name} (you)` : u.display_name,
+    h('div', { class: 'small muted' }, `@${u.username} · ${u.workouts} workout${u.workouts === 1 ? '' : 's'} · joined ${niceDate(u.created_at)}`),
+    h('div', { class: 'section-title' }, 'Routines'),
+    u.routines.length ? u.routines.map((r) => h('div', { class: 'routine', style: 'background:var(--soft)' },
+      h('h3', {}, r.name),
+      h('p', {}, r.exercises.map((e) => `${e.sets} × ${e.name.replace(/ \(.*\)/, '')}`).join(', ') || 'Empty'),
+      u.me ? null : h('button', { class: 'secondary', onclick: async () => {
+        if (await run(() => api(`/api/routines/${r.id}/copy`, { method: 'POST', body: {} }), `Copied "${r.name}" to your routines.`)) { closeSheet(); if (state.tab === 'train') render(); }
+      } }, 'Copy to my routines'))) : h('p', { class: 'hint' }, 'No routines yet.'),
+    h('div', { class: 'section-title' }, 'Recent workouts'),
+    u.recent.length ? u.recent.map((w) => h('button', { class: 'workout', style: 'background:var(--soft)', onclick: () => showWorkout(w.id) },
+      h('h3', {}, w.title), h('div', { class: 'meta' }, h('span', {}, niceDate(w.started_at)), h('span', {}, mins(w.duration_min)),
+        w.volume_kg ? h('span', {}, `${w.volume_kg.toLocaleString()} kg`) : null, w.prs.length ? h('span', {}, `🏆 ${w.prs.length}`) : null))) : h('p', { class: 'hint' }, 'No workouts yet.'),
+    h('p', { class: 'hint' }, 'Body measurements and photos are private, so they never show here.'));
+}
+
+// ---------- Muscle heatmap ----------
+// A simple front and back figure. Each muscle group is coloured by how many working sets hit it.
+
+const BODY_FRONT = {
+  Shoulders: ['M38 52 q-12 2 -14 16 l10 4 q2 -12 10 -16z', 'M82 52 q12 2 14 16 l-10 4 q-2 -12 -10 -16z'],
+  Chest: ['M44 56 h15 v20 q-10 2 -17 -4 q-2 -10 2 -16z', 'M61 56 h15 q4 6 2 16 q-7 6 -17 4z'],
+  Biceps: ['M24 72 l10 4 l-2 20 l-9 -2z', 'M96 72 l-10 4 l2 20 l9 -2z'],
+  Forearms: ['M22 96 l9 2 l-3 22 l-8 -2z', 'M98 96 l-9 2 l3 22 l8 -2z'],
+  Abs: ['M48 80 h24 l-2 34 h-20z'],
+  Adductors: ['M55 120 h10 l-2 20 h-6z'],
+  Quads: ['M44 118 l11 2 l-1 40 l-11 -2z', 'M76 118 l-11 2 l1 40 l11 -2z'],
+  Calves: ['M44 164 l9 0 l-1 30 l-7 0z', 'M76 164 l-9 0 l1 30 l7 0z'],
+};
+const BODY_BACK = {
+  Traps: ['M48 44 h24 l6 12 h-36z'],
+  Shoulders: ['M38 52 q-12 2 -14 16 l10 4 q2 -12 10 -16z', 'M82 52 q12 2 14 16 l-10 4 q-2 -12 -10 -16z'],
+  Back: ['M43 58 h34 q2 22 -6 40 h-22 q-8 -18 -6 -40z'],
+  Triceps: ['M24 72 l10 4 l-2 20 l-9 -2z', 'M96 72 l-10 4 l2 20 l9 -2z'],
+  Forearms: ['M22 96 l9 2 l-3 22 l-8 -2z', 'M98 96 l-9 2 l3 22 l8 -2z'],
+  Glutes: ['M46 100 h28 q4 12 -2 20 h-24 q-6 -8 -2 -20z'],
+  Hamstrings: ['M44 122 l11 0 l-1 38 l-11 -2z', 'M76 122 l-11 0 l1 38 l11 -2z'],
+  Calves: ['M44 164 l9 0 l-1 30 l-7 0z', 'M76 164 l-9 0 l1 30 l7 0z'],
+};
+function heatColour(sets) {
+  if (!sets) return 'var(--soft)';
+  if (sets < 4) return '#FDBA74';
+  if (sets < 8) return '#FB923C';
+  if (sets < 13) return '#EA580C';
+  return '#9A3412';
+}
+function figure(map, sets, label) {
+  const svg = s('svg', { viewBox: '0 0 120 200', role: 'img', 'aria-label': `${label} view` });
+  svg.append(s('circle', { cx: 60, cy: 30, r: 12, fill: 'var(--soft)' }), s('rect', { x: 52, y: 40, width: 16, height: 8, fill: 'var(--soft)' }));
+  for (const [muscle, paths] of Object.entries(map)) {
+    for (const d of paths) {
+      const p = s('path', { d, fill: heatColour(sets[muscle] || 0), stroke: 'var(--bg)', 'stroke-width': 1.5 });
+      p.append(s('title', {}, `${muscle}: ${sets[muscle] || 0} sets`));
+      svg.append(p);
+    }
+  }
+  return h('div', {}, svg, h('div', { class: 'label' }, label));
+}
+function heatmap(rows) {
+  const sets = {};
+  for (const r of rows || []) sets[r.muscle] = r.sets;
+  const top = (rows || []).slice(0, 4).map((r) => `${r.muscle} ${r.sets}`).join(' · ');
+  return h('div', { class: 'card' },
+    h('div', { class: 'heat' }, figure(BODY_FRONT, sets, 'Front'), figure(BODY_BACK, sets, 'Back')),
+    h('div', { class: 'heat-key' }, 'Sets:', ...[[1, '1-3'], [5, '4-7'], [9, '8-12'], [14, '13+']].map(([n, l]) => [h('span', { class: 'sw', style: `background:${heatColour(n)}` }), l])),
+    h('p', { class: 'hint', style: 'text-align:center;margin-top:6px' }, top || 'Nothing trained in the last 7 days.'));
+}
+
+// ---------- Yearly recap ----------
+
+async function showRecap(year, firstYear) {
+  const r = await run(() => api(`/api/recap?year=${year}`));
+  if (!r) return;
+  const years = [];
+  for (let y = new Date().getFullYear(); y >= (firstYear || year); y--) years.push(y);
+  const pick = select(years.map((y) => [y, String(y)]), String(year));
+  pick.addEventListener('change', () => showRecap(+pick.value, firstYear));
+  if (!r.workouts) { openSheet(`${year} in Kintore`, field('Year', pick), h('p', { class: 'empty' }, 'No workouts that year.')); return; }
+  const tonnes = r.volume_kg / 1000;
+  const card = (v, k) => h('div', { class: 'recap-card' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k));
+  const hr = r.favourite_hour, hourTxt = hr === 0 ? 'midnight' : hr < 12 ? `${hr}am` : hr === 12 ? 'noon' : `${hr - 12}pm`;
+  openSheet(`${year} in Kintore`, years.length > 1 ? field('Year', pick) : null,
+    h('div', { class: 'recap' },
+      h('div', { class: 'recap-hero' }, h('div', { class: 'big' }, String(r.workouts)), h('p', {}, `workouts since ${niceDate(r.first)}`),
+        h('p', {}, `${Math.round(r.minutes / 60)} hours under the bar, across ${r.weeks_trained} weeks.`)),
+      h('div', { class: 'recap-grid' },
+        card(`${tonnes.toFixed(1)} t`, `lifted in total, about ${Math.max(1, Math.round(tonnes / 12))} double-decker bus${Math.round(tonnes / 12) === 1 ? '' : 'es'}`),
+        card(String(r.prs), 'personal records broken'),
+        card(`${r.week_streak} wk`, 'longest streak of weeks in a row'),
+        card(r.sets.toLocaleString(), 'working sets')),
+      h('div', { class: 'recap-card' }, h('div', { class: 'k' }, 'Workouts each month'),
+        barChart(r.by_month, ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'], { showValues: true, height: 120, label: 'Workouts per month' })),
+      h('div', { class: 'recap-card' }, h('div', { class: 'k' }, 'Your habits'),
+        h('p', { style: 'margin:4px 0 0' }, `You trained most on ${r.favourite_day}, usually around ${hourTxt}.`)),
+      r.gains.length ? h('div', { class: 'recap-card' }, h('div', { class: 'k' }, 'Biggest gains (estimated 1RM)'),
+        r.gains.map((g0) => h('div', { class: 'measure-row' }, h('b', {}, g0.exercise.replace(/ \(.*\)/, '')), h('span', {}, `${kg(g0.from)} → ${kg(g0.to)} kg (+${g0.pct}%)`)))) : null,
+      h('div', { class: 'recap-card' }, h('div', { class: 'k' }, 'Most done'),
+        r.top_exercises.map((x, i) => h('div', { class: 'measure-row' }, h('span', {}, `${i + 1}. ${x.name}`), h('b', {}, `${x.times}×`)))),
+      h('div', { class: 'recap-card' }, h('div', { class: 'k' }, 'Sets by muscle'), heatmap(r.muscles))));
+}
+
 // ---------- Settings ----------
 
 async function openSettings() {
@@ -1056,16 +1307,53 @@ async function openSettings() {
       r.new_exercises.length ? h('p', { class: 'hint' }, `New exercises added: ${r.new_exercises.join(', ')}. Check their muscle groups in Exercises.`) : null,
       h('p', { class: 'hint' }, 'Tip: open a past workout in History and use "Save as routine" to rebuild your Hevy routines.')));
   });
+  const dn = h('input', { type: 'text', value: state.me.display_name, maxlength: 30 });
+  const un = h('input', { type: 'text', value: state.me.username, maxlength: 24, autocapitalize: 'none' });
+  const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Leave empty to keep it' });
+  const peopleBox = h('div', { class: 'stack' });
+  const drawPeople = async () => {
+    const d = await run(() => api('/api/admin/users'));
+    if (!d) return;
+    const base = location.origin;
+    fill(peopleBox,
+      d.users.map((u) => h('div', { class: 'measure-row' }, h('span', {}, h('b', {}, u.display_name), h('span', { class: 'muted' }, ` @${u.username} · ${u.workouts} workouts`)),
+        u.is_admin ? h('span', { class: 'muted small' }, 'you') : h('button', { class: 'link', style: 'color:var(--danger);padding:0;min-height:0', onclick: async () => {
+          if (!confirm(`Remove ${u.display_name}? Their workouts, routines, body log and photos are deleted for good.`)) return;
+          if (await run(() => api(`/api/admin/users/${u.id}`, { method: 'DELETE' }), 'Removed.') !== undefined) drawPeople();
+        } }, 'Remove'))),
+      d.invites.map((i) => {
+        const link = `${base}/join?code=${i.code}`;
+        const box = h('input', { type: 'text', readonly: true, value: link, 'aria-label': 'Invite link' });
+        return h('div', { class: 'stack', style: 'gap:4px' }, h('div', { class: 'small muted' }, `Invite link, works once, until ${niceDate(i.expires_at)}:`),
+          h('div', { class: 'copy-box' }, box,
+            h('button', { class: 'primary', onclick: async () => {
+              if (navigator.share) { try { await navigator.share({ title: 'Join me on Kintore', url: link }); return; } catch { /* fall back to copying */ } }
+              try { await navigator.clipboard.writeText(link); toast('Link copied.'); } catch { box.select(); }
+            } }, navigator.share ? 'Share' : 'Copy'),
+            h('button', { class: 'secondary', 'aria-label': 'Cancel invite', onclick: async () => { await run(() => api(`/api/admin/invites/${i.code}`, { method: 'DELETE' })); drawPeople(); } }, '✕')));
+      }),
+      h('button', { class: 'secondary', onclick: async () => { if (await run(() => api('/api/admin/invites', { method: 'POST' }))) drawPeople(); } }, '+ Make an invite link'),
+      h('p', { class: 'hint' }, 'Mates need to be on your Tailscale to open the link (share your machine with them from the Tailscale admin console). They get their own login and history. Their body log and photos are private to them, like yours.'));
+  };
+  if (st.is_admin) drawPeople();
   openSheet('Settings',
+    h('div', { class: 'section-title' }, 'You'),
+    h('div', { class: 'grid2' }, field('Name mates see', dn), field('Username', un)),
+    st.is_admin ? h('p', { class: 'hint' }, 'You log in with your Yotei password; the username box can stay empty.') : field('New password', pw),
+    h('button', { class: 'primary', onclick: async () => {
+      const r = await run(() => api('/api/me', { method: 'PUT', body: { display_name: dn.value, username: un.value, ...(pw.value ? { password: pw.value } : {}) } }), 'Saved.');
+      if (r) { state.me = r; pw.value = ''; }
+    } }, 'Save'),
+    st.is_admin ? [h('div', { class: 'section-title' }, 'People'), peopleBox] : null,
     h('div', { class: 'section-title' }, 'Bring in Hevy history'),
     h('p', { class: 'hint' }, 'In Hevy: Profile › Settings › Export & Import Data › Export Workouts. Save the file, then pick it here. Running it again only adds new workouts.'),
     h('button', { class: 'primary', onclick: () => file.click() }, 'Choose Hevy CSV'), file, importOut,
     h('div', { class: 'section-title' }, 'Gym'),
     h('div', { class: 'grid2' }, field('Bar weight (kg)', bar), field('Default rest (seconds)', rest)),
     field('Plates you have (kg, comma separated)', plates),
-    h('div', { class: 'section-title' }, 'Links'),
-    h('p', { class: 'hint' }, st.yotei_linked ? '✓ Linked to Yotei: finishing a workout ticks that day\'s gym session.' : 'Not linked to Yotei yet. Running Kintore\'s setup on the server links them.'),
-    field('Yotei address', yotei), field('Hub address', hub),
+    st.is_admin ? h('div', { class: 'section-title' }, 'Links') : null,
+    !st.is_admin ? null : h('p', { class: 'hint' }, st.yotei_linked ? '✓ Linked to Yotei: finishing a workout ticks that day\'s gym session.' : 'Not linked to Yotei yet. Running Kintore\'s setup on the server links them.'),
+    st.is_admin ? field('Yotei address', yotei) : null, st.is_admin ? field('Hub address', hub) : null,
     h('button', { class: 'primary', onclick: async () => {
       const r = await run(() => api('/api/settings', { method: 'PUT', body: { bar_kg: bar.value, plates: plates.value, default_rest: rest.value, yotei_url: yotei.value, hub_url: hub.value } }), 'Settings saved.');
       if (r) { state.settings = r; setHubLink(); }
@@ -1088,8 +1376,8 @@ window.addEventListener('scroll', () => document.getElementById('top').classList
 
 async function boot() {
   try {
-    const [st, server] = await Promise.all([api('/api/settings'), api('/api/draft'), loadExercises()]);
-    state.settings = st;
+    const [st, server, who] = await Promise.all([api('/api/settings'), api('/api/draft'), api('/api/me'), loadExercises()]);
+    state.settings = st; state.me = who;
     let local = null;
     try { local = JSON.parse(localStorage.getItem('kintore:draft') || 'null'); } catch { /* */ }
     // Carry on with whichever copy of the workout in progress is newer (this phone's or the server's).

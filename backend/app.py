@@ -1,6 +1,8 @@
 """Kintore: a free, private gym tracker. Routines, workouts, PRs, graphs, body measurements and photos.
 
-Runs next to Yotei on the same server. Finishing a workout ticks that day's gym session in Yotei.
+Runs next to Yotei on the same server. The owner logs in with the password in .env; mates join with an
+invite link and get their own account. Workouts show in everyone's Social feed; body measurements and
+photos never leave their owner's account. Finishing a workout as the owner ticks that day's gym session in Yotei.
 """
 import csv
 import io
@@ -8,13 +10,15 @@ import json
 import os
 import secrets
 import subprocess
+import time
 import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory, session
+from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
@@ -27,13 +31,8 @@ FRONTEND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "front
 SET_TYPES = {"normal", "warmup", "drop", "failure"}
 KINDS = {"weight", "bodyweight", "assisted", "duration", "distance"}
 MEASURES = ["weight_kg", "body_fat", "waist_cm", "chest_cm", "arm_cm", "thigh_cm", "neck_cm", "hips_cm"]
-DEFAULTS = {
-    "bar_kg": "20",
-    "plates": "25,20,15,10,5,2.5,1.25",
-    "default_rest": "90",
-    "yotei_url": "",
-    "hub_url": "",
-}
+USER_DEFAULTS = {"bar_kg": "20", "plates": "25,20,15,10,5,2.5,1.25", "default_rest": "90"}
+SERVER_DEFAULTS = {"yotei_url": "", "hub_url": ""}  # only the owner can change these
 
 app = Flask(__name__, static_folder=FRONTEND, static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024
@@ -75,21 +74,52 @@ def bad(msg, code=400):
     return jsonify({"error": msg}), code
 
 
-def setting(key):
+def me():
+    return g.uid
+
+
+def is_admin():
+    return bool(g.get("admin"))
+
+
+def user_setting(key, uid=None):
+    row = db.get_db().execute("SELECT value FROM user_settings WHERE user_id = ? AND key = ?", (uid or me(), key)).fetchone()
+    return row[0] if row and row[0] is not None else USER_DEFAULTS.get(key, "")
+
+
+def put_user_setting(key, value, uid=None):
+    db.get_db().execute("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) "
+                        "ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value", (uid or me(), key, value))
+
+
+def server_setting(key):
     row = db.get_db().execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-    return row[0] if row and row[0] is not None else DEFAULTS.get(key, "")
+    return row[0] if row and row[0] is not None else SERVER_DEFAULTS.get(key, "")
 
 
-# ---------- Login (same idea as Yotei: one password, remembered for a year) ----------
+# ---------- Logging in ----------
+# The owner (user 1) uses the password in .env, typed on its own. Everyone else types their username too.
 
-PUBLIC_API = {"/api/login", "/api/health"}
+PUBLIC_API = {"/api/login", "/api/health", "/api/join", "/api/invite-check"}
+
+
+def _owner_password():
+    return os.getenv("KINTORE_PASSWORD", "")
 
 
 @app.before_request
 def require_login():
-    password = os.getenv("KINTORE_PASSWORD", "")
-    if not password or session.get("ok"):
-        return None
+    uid = session.get("uid")
+    if not uid and session.get("ok"):  # logged in before accounts existed: that was the owner
+        uid = session["uid"] = 1
+    if not _owner_password() and not uid:
+        uid = 1  # no password set (running on a PC to try it): everything is the owner's
+    if uid:
+        row = db.get_db().execute("SELECT id, is_admin FROM users WHERE id = ?", (uid,)).fetchone()
+        if row:
+            g.uid, g.admin = row["id"], bool(row["is_admin"])
+            return None
+        session.clear()  # the account was removed
     path = request.path
     if path.startswith("/api/") and path not in PUBLIC_API:
         return jsonify({"error": "Please log in"}), 401
@@ -103,14 +133,33 @@ def login_page():
     return app.send_static_file("login.html")
 
 
+@app.get("/join")
+def join_page():
+    return app.send_static_file("join.html")
+
+
 @app.post("/api/login")
 def login():
-    password = os.getenv("KINTORE_PASSWORD", "")
-    if password and secrets.compare_digest(str(body().get("password", "")), password):
-        session.permanent = True
-        session["ok"] = True
-        return jsonify({"ok": True})
-    return bad("Wrong password", 401)
+    data = body()
+    username = (data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+    conn = db.get_db()
+    owner = conn.execute("SELECT * FROM users WHERE id = 1").fetchone()
+    uid = None
+    if (not username or username.lower() == owner["username"].lower()) and _owner_password() \
+            and secrets.compare_digest(password, _owner_password()):
+        uid = 1
+    elif username:
+        row = conn.execute("SELECT * FROM users WHERE username = ? AND id != 1", (username,)).fetchone()
+        if row and row["password_hash"] and check_password_hash(row["password_hash"], password):
+            uid = row["id"]
+    if not uid:
+        time.sleep(0.6)  # slow down guessing
+        return bad("That name and password didn't match.", 401)
+    session.clear()
+    session.permanent = True
+    session["uid"] = uid
+    return jsonify({"ok": True})
 
 
 @app.post("/api/logout")
@@ -129,7 +178,153 @@ def index():
     return app.send_static_file("index.html")
 
 
-# ---------- Exercises ----------
+def _user_row(conn, uid):
+    r = conn.execute("SELECT id, username, display_name, is_admin, created_at FROM users WHERE id = ?", (uid,)).fetchone()
+    return dict(r) if r else None
+
+
+@app.get("/api/me")
+def get_me():
+    return jsonify(_user_row(db.get_db(), me()))
+
+
+USERNAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+
+def _check_username(conn, name, uid=None):
+    name = (name or "").strip().lower()
+    if not (2 <= len(name) <= 24) or set(name) - USERNAME_OK:
+        raise ValueError("Usernames are 2-24 letters, numbers, dots, dashes or underscores.")
+    clash = conn.execute("SELECT id FROM users WHERE username = ?", (name,)).fetchone()
+    if clash and clash[0] != uid:
+        raise ValueError("That username is taken.")
+    return name
+
+
+def _check_display(name):
+    name = (name or "").strip()
+    if not (1 <= len(name) <= 30):
+        raise ValueError("Pick a name (30 characters at most).")
+    return name
+
+
+@app.put("/api/me")
+def edit_me():
+    data = body()
+    conn = db.get_db()
+    try:
+        if "username" in data:
+            conn.execute("UPDATE users SET username = ? WHERE id = ?", (_check_username(conn, data["username"], me()), me()))
+        if "display_name" in data:
+            conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (_check_display(data["display_name"]), me()))
+        if data.get("password"):
+            if me() == 1:
+                raise ValueError("Your password is the one in the server's .env file (shared with Yotei).")
+            if len(data["password"]) < 8:
+                raise ValueError("Passwords need at least 8 characters.")
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(data["password"]), me()))
+    except ValueError as e:
+        conn.rollback()
+        return bad(str(e))
+    conn.commit()
+    return get_me()
+
+
+# ---------- Invites and people (the owner manages these) ----------
+
+@app.post("/api/admin/invites")
+def make_invite():
+    if not is_admin():
+        return bad("Only the server's owner can invite people.", 403)
+    code = secrets.token_urlsafe(12)
+    now = now_local()
+    conn = db.get_db()
+    conn.execute("INSERT INTO invites (code, created_at, expires_at) VALUES (?, ?, ?)",
+                 (code, now.isoformat(timespec="minutes"), (now + timedelta(days=7)).isoformat(timespec="minutes")))
+    conn.commit()
+    return jsonify({"code": code, "expires_at": (now + timedelta(days=7)).date().isoformat()}), 201
+
+
+@app.get("/api/admin/users")
+def admin_users():
+    if not is_admin():
+        return bad("Only the server's owner can see this.", 403)
+    conn = db.get_db()
+    users = db.rows(conn.execute(
+        "SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at, COUNT(w.id) AS workouts "
+        "FROM users u LEFT JOIN workouts w ON w.user_id = u.id GROUP BY u.id ORDER BY u.id"))
+    invites = db.rows(conn.execute("SELECT code, expires_at FROM invites WHERE used_by IS NULL AND expires_at > ? ORDER BY created_at DESC",
+                                   (now_local().isoformat(timespec="minutes"),)))
+    return jsonify({"users": users, "invites": invites})
+
+
+@app.delete("/api/admin/invites/<code>")
+def cancel_invite(code):
+    if not is_admin():
+        return bad("Only the server's owner can do this.", 403)
+    conn = db.get_db()
+    conn.execute("DELETE FROM invites WHERE code = ? AND used_by IS NULL", (code,))
+    conn.commit()
+    return "", 204
+
+
+@app.delete("/api/admin/users/<int:uid>")
+def remove_user(uid):
+    """Remove a mate and everything of theirs (workouts, routines, body log and photos)."""
+    if not is_admin():
+        return bad("Only the server's owner can do this.", 403)
+    if uid == 1:
+        return bad("That's you.")
+    conn = db.get_db()
+    for (fn,) in conn.execute("SELECT filename FROM photos WHERE user_id = ?", (uid,)).fetchall():
+        try:
+            os.remove(os.path.join(db.PHOTO_DIR, fn))
+        except OSError:
+            pass
+    for table in ("photos", "measurements", "workouts", "routines"):
+        conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
+    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+    conn.commit()
+    return "", 204
+
+
+def _valid_invite(conn, code):
+    return conn.execute("SELECT * FROM invites WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+                        (code or "", now_local().isoformat(timespec="minutes"))).fetchone()
+
+
+@app.get("/api/invite-check")
+def invite_check():
+    ok = _valid_invite(db.get_db(), request.args.get("code"))
+    return jsonify({"ok": bool(ok)})
+
+
+@app.post("/api/join")
+def join():
+    data = body()
+    conn = db.get_db()
+    inv = _valid_invite(conn, data.get("code"))
+    if not inv:
+        time.sleep(0.6)
+        return bad("This invite link has expired or been used. Ask for a new one.", 400)
+    try:
+        username = _check_username(conn, data.get("username"))
+        display = _check_display(data.get("display_name"))
+        if len(str(data.get("password") or "")) < 8:
+            raise ValueError("Passwords need at least 8 characters.")
+    except ValueError as e:
+        return bad(str(e))
+    uid = conn.execute("INSERT INTO users (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                       (username, display, generate_password_hash(data["password"]), now_local().isoformat(timespec="minutes"))).lastrowid
+    conn.execute("UPDATE invites SET used_by = ? WHERE code = ?", (uid, inv["code"]))
+    conn.commit()
+    session.clear()
+    session.permanent = True
+    session["uid"] = uid
+    return jsonify({"ok": True}), 201
+
+
+# ---------- Exercises (one shared library) ----------
 
 def _exercise_fields(data, partial=False):
     out = {}
@@ -146,7 +341,7 @@ def _exercise_fields(data, partial=False):
         out["kind"] = data.get("kind") if data.get("kind") in KINDS else "weight"
     if "rest_sec" in data or not partial:
         try:
-            out["rest_sec"] = max(0, min(900, int(data.get("rest_sec", setting("default_rest")))))
+            out["rest_sec"] = max(0, min(900, int(data.get("rest_sec", user_setting("default_rest")))))
         except (TypeError, ValueError):
             raise ValueError("rest_sec must be a number of seconds")
     if "notes" in data:
@@ -158,9 +353,12 @@ def _exercise_fields(data, partial=False):
 def list_exercises():
     conn = db.get_db()
     rows = db.rows(conn.execute(
-        "SELECT e.*, COUNT(DISTINCT s.workout_id) AS times, MAX(w.started_at) AS last_done "
-        "FROM exercises e LEFT JOIN workout_sets s ON s.exercise_id = e.id LEFT JOIN workouts w ON w.id = s.workout_id "
-        "GROUP BY e.id ORDER BY e.name COLLATE NOCASE"))
+        "SELECT e.*, "
+        "(SELECT COUNT(DISTINCT s.workout_id) FROM workout_sets s JOIN workouts w ON w.id = s.workout_id "
+        " WHERE s.exercise_id = e.id AND w.user_id = ?) AS times, "
+        "(SELECT MAX(w.started_at) FROM workout_sets s JOIN workouts w ON w.id = s.workout_id "
+        " WHERE s.exercise_id = e.id AND w.user_id = ?) AS last_done "
+        "FROM exercises e ORDER BY e.name COLLATE NOCASE", (me(), me())))
     return jsonify({"exercises": rows, "muscles": seed.MUSCLES, "equipment": seed.EQUIPMENT})
 
 
@@ -200,7 +398,7 @@ def edit_exercise(eid):
 def delete_exercise(eid):
     conn = db.get_db()
     if conn.execute("SELECT 1 FROM workout_sets WHERE exercise_id = ? LIMIT 1", (eid,)).fetchone():
-        return bad("This exercise has history, so it can't be deleted. Rename it instead.")
+        return bad("Someone has done this exercise, so it can't be deleted. Rename it instead.")
     conn.execute("DELETE FROM routine_exercises WHERE exercise_id = ?", (eid,))
     conn.execute("DELETE FROM exercises WHERE id = ?", (eid,))
     conn.commit()
@@ -224,7 +422,7 @@ def records(sets, kind):
     """The bests in a list of sets. Which ones count depends on the kind of exercise."""
     sets = working(sets)
     out = {}
-    if kind in ("weight",):
+    if kind == "weight":
         weights = [s["weight_kg"] for s in sets if s.get("weight_kg") and s.get("reps")]
         ones = [e1rm(s["weight_kg"], s["reps"]) for s in sets]
         vols = [s["weight_kg"] * s["reps"] for s in sets if s.get("weight_kg") and s.get("reps")]
@@ -234,9 +432,9 @@ def records(sets, kind):
             out["e1rm"] = max(o for o in ones if o)
         if vols:
             out["best_set_volume"] = round(max(vols), 1)
-    if kind in ("bodyweight", "assisted", "weight"):
+    if kind in ("bodyweight", "assisted"):
         reps = [s["reps"] for s in sets if s.get("reps")]
-        if reps and kind != "weight":
+        if reps:
             out["most_reps"] = max(reps)
         if kind == "bodyweight":
             added = [s["weight_kg"] for s in sets if s.get("weight_kg") and s.get("reps")]
@@ -257,26 +455,22 @@ RECORD_NAMES = {"heaviest": "Heaviest weight", "e1rm": "Best estimated 1RM", "be
                 "most_reps": "Most reps", "longest": "Longest", "farthest": "Farthest"}
 
 
-def _sets_before(conn, eid, before):
+def _sets_before(conn, eid, before, uid):
     return db.rows(conn.execute(
-        "SELECT s.* FROM workout_sets s JOIN workouts w ON w.id = s.workout_id WHERE s.exercise_id = ? AND w.started_at < ?",
-        (eid, before)))
+        "SELECT s.* FROM workout_sets s JOIN workouts w ON w.id = s.workout_id "
+        "WHERE s.exercise_id = ? AND w.started_at < ? AND w.user_id = ?", (eid, before, uid)))
 
 
-def _previous(conn, eids, before=None):
+def _previous(conn, eids, uid):
     """The sets from the last time each exercise was done, for the 'Previous' column."""
     out = {}
     for eid in eids:
         row = conn.execute(
-            "SELECT w.id FROM workouts w JOIN workout_sets s ON s.workout_id = w.id WHERE s.exercise_id = ? "
-            + ("AND w.started_at < ? " if before else "") + "ORDER BY w.started_at DESC LIMIT 1",
-            (eid, before) if before else (eid,)).fetchone()
-        if row:
-            out[eid] = db.rows(conn.execute(
-                "SELECT set_type, weight_kg, reps, rpe, distance_km, duration_sec FROM workout_sets "
-                "WHERE workout_id = ? AND exercise_id = ? ORDER BY ex_position, set_index", (row[0], eid)))
-        else:
-            out[eid] = []
+            "SELECT w.id FROM workouts w JOIN workout_sets s ON s.workout_id = w.id "
+            "WHERE s.exercise_id = ? AND w.user_id = ? ORDER BY w.started_at DESC LIMIT 1", (eid, uid)).fetchone()
+        out[eid] = db.rows(conn.execute(
+            "SELECT set_type, weight_kg, reps, rpe, distance_km, duration_sec FROM workout_sets "
+            "WHERE workout_id = ? AND exercise_id = ? ORDER BY ex_position, set_index", (row[0], eid))) if row else []
     return out
 
 
@@ -286,29 +480,34 @@ def previous():
         ids = [int(x) for x in request.args.get("ids", "").split(",") if x]
     except ValueError:
         return bad("ids must be numbers")
-    return jsonify({str(k): v for k, v in _previous(db.get_db(), ids[:50]).items()})
+    return jsonify({str(k): v for k, v in _previous(db.get_db(), ids[:50], me()).items()})
 
 
 # ---------- Routines ----------
 
-def _routine(conn, rid):
-    r = conn.execute("SELECT * FROM routines WHERE id = ?", (rid,)).fetchone()
+def _routine(conn, rid, uid=None):
+    """A routine, if it belongs to uid (or to anyone, when uid is None)."""
+    r = conn.execute("SELECT * FROM routines WHERE id = ?" + (" AND user_id = ?" if uid else ""),
+                     (rid, uid) if uid else (rid,)).fetchone()
     if not r:
         return None
     r = dict(r)
     r["exercises"] = db.rows(conn.execute(
         "SELECT re.*, e.name, e.muscle, e.equipment, e.kind, e.rest_sec AS default_rest FROM routine_exercises re "
         "JOIN exercises e ON e.id = re.exercise_id WHERE re.routine_id = ? ORDER BY re.position", (rid,)))
-    last = conn.execute("SELECT MAX(started_at) FROM workouts WHERE routine_id = ?", (rid,)).fetchone()[0]
-    r["last_done"] = last
+    r["last_done"] = conn.execute("SELECT MAX(started_at) FROM workouts WHERE routine_id = ? AND user_id = ?",
+                                  (rid, r["user_id"])).fetchone()[0]
     return r
+
+
+def _routines_of(conn, uid):
+    ids = [x[0] for x in conn.execute("SELECT id FROM routines WHERE user_id = ? ORDER BY position, id", (uid,))]
+    return [_routine(conn, i) for i in ids]
 
 
 @app.get("/api/routines")
 def list_routines():
-    conn = db.get_db()
-    ids = [r[0] for r in conn.execute("SELECT id FROM routines ORDER BY position, id")]
-    return jsonify([_routine(conn, i) for i in ids])
+    return jsonify(_routines_of(db.get_db(), me()))
 
 
 def _save_routine_exercises(conn, rid, items):
@@ -321,8 +520,16 @@ def _save_routine_exercises(conn, rid, items):
         rest = it.get("rest_sec")
         rest = max(0, min(900, int(rest))) if rest not in (None, "") else None
         reps = (str(it.get("reps") or "").strip()[:10]) or None
-        conn.execute("INSERT INTO routine_exercises (routine_id, exercise_id, position, sets, reps, rest_sec, notes) "
-                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (rid, eid, pos, sets, reps, rest, (it.get("notes") or "").strip()[:300] or None))
+        sup = (str(it.get("superset") or "").strip()[:2]) or None
+        conn.execute("INSERT INTO routine_exercises (routine_id, exercise_id, position, sets, reps, rest_sec, notes, superset) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     (rid, eid, pos, sets, reps, rest, (it.get("notes") or "").strip()[:300] or None, sup))
+
+
+def _new_routine(conn, uid, name, notes=None):
+    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM routines WHERE user_id = ?", (uid,)).fetchone()[0]
+    return conn.execute("INSERT INTO routines (name, position, notes, user_id) VALUES (?, ?, ?, ?)",
+                        (name, pos, notes, uid)).lastrowid
 
 
 @app.post("/api/routines")
@@ -332,9 +539,7 @@ def add_routine():
     if not name:
         return bad("name is required")
     conn = db.get_db()
-    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM routines").fetchone()[0]
-    rid = conn.execute("INSERT INTO routines (name, position, notes) VALUES (?, ?, ?)",
-                       (name, pos, (data.get("notes") or "").strip()[:500] or None)).lastrowid
+    rid = _new_routine(conn, me(), name, (data.get("notes") or "").strip()[:500] or None)
     try:
         _save_routine_exercises(conn, rid, data.get("exercises") or [])
     except (ValueError, TypeError) as e:
@@ -348,7 +553,7 @@ def add_routine():
 def edit_routine(rid):
     data = body()
     conn = db.get_db()
-    if not conn.execute("SELECT 1 FROM routines WHERE id = ?", (rid,)).fetchone():
+    if not _routine(conn, rid, me()):
         return bad("not found", 404)
     if "name" in data:
         name = (data.get("name") or "").strip()[:60]
@@ -370,7 +575,7 @@ def edit_routine(rid):
 @app.delete("/api/routines/<int:rid>")
 def delete_routine(rid):
     conn = db.get_db()
-    conn.execute("DELETE FROM routines WHERE id = ?", (rid,))
+    conn.execute("DELETE FROM routines WHERE id = ? AND user_id = ?", (rid, me()))
     conn.commit()
     return "", 204
 
@@ -379,41 +584,46 @@ def delete_routine(rid):
 def order_routines():
     conn = db.get_db()
     for pos, rid in enumerate(body().get("ids") or []):
-        conn.execute("UPDATE routines SET position = ? WHERE id = ?", (pos, rid))
+        conn.execute("UPDATE routines SET position = ? WHERE id = ? AND user_id = ?", (pos, rid, me()))
     conn.commit()
     return jsonify({"ok": True})
 
 
-def _blank_set():
-    return {"set_type": "normal", "weight_kg": None, "reps": None, "rpe": None,
-            "distance_km": None, "duration_sec": None, "done": False}
+@app.post("/api/routines/<int:rid>/copy")
+def copy_routine(rid):
+    """Copy a mate's routine into your own."""
+    conn = db.get_db()
+    r = _routine(conn, rid)
+    if not r:
+        return bad("not found", 404)
+    name = (body().get("name") or r["name"]).strip()[:60]
+    new = _new_routine(conn, me(), name, r["notes"])
+    _save_routine_exercises(conn, new, r["exercises"])
+    conn.commit()
+    return jsonify(_routine(conn, new)), 201
 
 
-def _draft_exercise(ex, prev, sets=None, reps=None, rest=None, notes=None):
-    n = sets or len(prev) or 3
-    out_sets = []
-    for i in range(n):
-        s = _blank_set()
-        if i < len(prev):
-            s["set_type"] = prev[i]["set_type"] if prev[i]["set_type"] in SET_TYPES else "normal"
-        out_sets.append(s)
-    return {"exercise_id": ex["id"], "name": ex["name"], "kind": ex["kind"], "muscle": ex["muscle"],
-            "rest_sec": rest if rest is not None else ex["rest_sec"], "target_reps": reps, "notes": notes,
-            "previous": prev, "sets": out_sets}
+def _blank_set(t="normal"):
+    return {"set_type": t, "weight_kg": None, "reps": None, "rpe": None, "distance_km": None, "duration_sec": None, "done": False}
 
 
 @app.post("/api/routines/<int:rid>/start")
 def start_routine(rid):
     """A new in-progress workout from a routine, with last time's numbers alongside."""
     conn = db.get_db()
-    r = _routine(conn, rid)
+    r = _routine(conn, rid, me())
     if not r:
         return bad("not found", 404)
-    prev = _previous(conn, [e["exercise_id"] for e in r["exercises"]])
+    prev = _previous(conn, [e["exercise_id"] for e in r["exercises"]], me())
     exercises = []
     for e in r["exercises"]:
-        ex = {"id": e["exercise_id"], "name": e["name"], "kind": e["kind"], "muscle": e["muscle"], "rest_sec": e["default_rest"]}
-        exercises.append(_draft_exercise(ex, prev[e["exercise_id"]], e["sets"], e["reps"], e["rest_sec"], e["notes"]))
+        p = prev[e["exercise_id"]]
+        n = e["sets"] or len(p) or 3
+        exercises.append({
+            "exercise_id": e["exercise_id"], "name": e["name"], "kind": e["kind"], "muscle": e["muscle"],
+            "rest_sec": e["rest_sec"] if e["rest_sec"] is not None else e["default_rest"], "target_reps": e["reps"],
+            "notes": e["notes"], "superset": e["superset"], "previous": p,
+            "sets": [_blank_set(p[i]["set_type"] if i < len(p) and p[i]["set_type"] in SET_TYPES else "normal") for i in range(n)]})
     draft = {"title": r["name"], "routine_id": rid, "started_at": now_local().strftime("%Y-%m-%dT%H:%M:%S"),
              "notes": "", "exercises": exercises}
     _put_draft(conn, draft)
@@ -423,15 +633,14 @@ def start_routine(rid):
 # ---------- The workout in progress (kept on the server so another device can carry on) ----------
 
 def _put_draft(conn, draft):
-    conn.execute("INSERT INTO settings (key, value) VALUES ('draft', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                 (json.dumps(draft),))
+    put_user_setting("draft", json.dumps(draft))
     conn.commit()
 
 
 @app.get("/api/draft")
 def get_draft():
-    row = db.get_db().execute("SELECT value FROM settings WHERE key = 'draft'").fetchone()
-    return jsonify(json.loads(row[0]) if row and row[0] else None)
+    v = user_setting("draft")
+    return jsonify(json.loads(v) if v else None)
 
 
 @app.put("/api/draft")
@@ -446,7 +655,7 @@ def save_draft():
 @app.delete("/api/draft")
 def discard_draft():
     conn = db.get_db()
-    conn.execute("DELETE FROM settings WHERE key = 'draft'")
+    conn.execute("DELETE FROM user_settings WHERE user_id = ? AND key = 'draft'", (me(),))
     conn.commit()
     return "", 204
 
@@ -480,6 +689,7 @@ def _write_sets(conn, wid, exercises, only_done=True):
         eid = ex.get("exercise_id")
         if not conn.execute("SELECT 1 FROM exercises WHERE id = ?", (eid,)).fetchone():
             raise ValueError("unknown exercise")
+        sup = (str(ex.get("superset") or "").strip()[:2]) or None
         idx = 0
         for s in ex.get("sets") or []:
             if only_done and not s.get("done"):
@@ -490,16 +700,17 @@ def _write_sets(conn, wid, exercises, only_done=True):
                 continue  # an empty set
             conn.execute(
                 "INSERT INTO workout_sets (workout_id, exercise_id, ex_position, set_index, set_type, weight_kg, reps, rpe, "
-                "distance_km, duration_sec, exercise_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "distance_km, duration_sec, exercise_notes, superset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (wid, eid, pos, idx, s.get("set_type") if s.get("set_type") in SET_TYPES else "normal", *row,
-                 ((ex.get("notes") or "").strip()[:500] or None) if idx == 0 else None))
+                 ((ex.get("notes") or "").strip()[:500] or None) if idx == 0 else None, sup))
             idx += 1
             count += 1
     return count
 
 
 def _workout(conn, wid):
-    w = conn.execute("SELECT * FROM workouts WHERE id = ?", (wid,)).fetchone()
+    w = conn.execute("SELECT w.*, u.display_name AS user_name FROM workouts w JOIN users u ON u.id = w.user_id WHERE w.id = ?",
+                     (wid,)).fetchone()
     if not w:
         return None
     w = dict(w)
@@ -510,9 +721,11 @@ def _workout(conn, wid):
     for s in sets:
         if not exercises or exercises[-1]["ex_position"] != s["ex_position"]:
             exercises.append({"ex_position": s["ex_position"], "exercise_id": s["exercise_id"], "name": s["name"],
-                              "kind": s["kind"], "muscle": s["muscle"], "notes": s["exercise_notes"], "sets": []})
+                              "kind": s["kind"], "muscle": s["muscle"], "notes": s["exercise_notes"],
+                              "superset": s["superset"], "sets": []})
         exercises[-1]["sets"].append({k: s[k] for k in ("set_type", "weight_kg", "reps", "rpe", "distance_km", "duration_sec")})
     w["exercises"] = exercises
+    w["mine"] = w["user_id"] == me()
     w.update(_summary(w))
     return w
 
@@ -528,10 +741,10 @@ def _summary(w):
 
 
 def _prs(conn, w):
-    """Which records this workout beat (it has to beat an earlier best, so first-ever sets don't count)."""
+    """Which of its owner's records this workout beat (it has to beat an earlier best, so first-ever sets don't count)."""
     out = []
     for e in w["exercises"]:
-        before = records(_sets_before(conn, e["exercise_id"], w["started_at"]), e["kind"])
+        before = records(_sets_before(conn, e["exercise_id"], w["started_at"], w["user_id"]), e["kind"])
         now = records(e["sets"], e["kind"])
         for k, v in now.items():
             if k in before and v > before[k]:
@@ -539,7 +752,24 @@ def _prs(conn, w):
     return out
 
 
+def _social(conn, w, full=False):
+    w["likes"] = conn.execute("SELECT COUNT(*) FROM likes WHERE workout_id = ?", (w["id"],)).fetchone()[0]
+    w["liked"] = bool(conn.execute("SELECT 1 FROM likes WHERE workout_id = ? AND user_id = ?", (w["id"], me())).fetchone())
+    w["liked_by"] = [r[0] for r in conn.execute(
+        "SELECT u.display_name FROM likes l JOIN users u ON u.id = l.user_id WHERE l.workout_id = ? ORDER BY u.display_name", (w["id"],))]
+    cs = db.rows(conn.execute(
+        "SELECT c.id, c.text, c.created_at, c.user_id, u.display_name AS user_name FROM comments c JOIN users u ON u.id = c.user_id "
+        "WHERE c.workout_id = ? ORDER BY c.created_at, c.id", (w["id"],)))
+    for c in cs:
+        c["can_delete"] = c["user_id"] == me() or w["user_id"] == me()
+    w["comment_count"] = len(cs)
+    w["comments"] = cs if full else cs[-2:]
+    return w
+
+
 def _tell_yotei(w):
+    if w["user_id"] != 1:
+        return "off"  # Yotei is the owner's planner
     url, token = os.getenv("YOTEI_URL", "").rstrip("/"), os.getenv("YOTEI_TOKEN", "")
     if not url or not token:
         return "off"
@@ -560,14 +790,12 @@ def finish_workout():
     now = now_local().strftime("%Y-%m-%dT%H:%M")
     title = (data.get("title") or "Workout").strip()[:60] or "Workout"
     started = _clean_time(data.get("started_at"), now)
-    ended = _clean_time(data.get("ended_at"), now)
-    if ended < started:
-        ended = started
+    ended = max(started, _clean_time(data.get("ended_at"), now))
     routine_id = data.get("routine_id")
-    if routine_id and not conn.execute("SELECT 1 FROM routines WHERE id = ?", (routine_id,)).fetchone():
+    if routine_id and not _routine(conn, routine_id, me()):
         routine_id = None
-    wid = conn.execute("INSERT INTO workouts (title, routine_id, started_at, ended_at, notes) VALUES (?, ?, ?, ?, ?)",
-                       (title, routine_id, started, ended, (data.get("notes") or "").strip()[:1000] or None)).lastrowid
+    wid = conn.execute("INSERT INTO workouts (title, routine_id, started_at, ended_at, notes, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+                       (title, routine_id, started, ended, (data.get("notes") or "").strip()[:1000] or None, me())).lastrowid
     try:
         n = _write_sets(conn, wid, data.get("exercises") or [])
     except (ValueError, TypeError) as e:
@@ -577,11 +805,12 @@ def finish_workout():
         conn.rollback()
         return bad("Tick at least one set before finishing.")
     if routine_id and data.get("update_routine"):
-        items = [{"exercise_id": e["exercise_id"], "sets": len([s for s in e.get("sets") or [] if s.get("done")]) or len(e.get("sets") or []),
-                  "reps": e.get("target_reps"), "rest_sec": e.get("rest_sec"), "notes": e.get("notes")}
+        items = [{"exercise_id": e["exercise_id"],
+                  "sets": len([s for s in e.get("sets") or [] if s.get("done")]) or len(e.get("sets") or []),
+                  "reps": e.get("target_reps"), "rest_sec": e.get("rest_sec"), "notes": e.get("notes"), "superset": e.get("superset")}
                  for e in data.get("exercises") or []]
         _save_routine_exercises(conn, routine_id, items)
-    conn.execute("DELETE FROM settings WHERE key = 'draft'")
+    conn.execute("DELETE FROM user_settings WHERE user_id = ? AND key = 'draft'", (me(),))
     conn.commit()
     w = _workout(conn, wid)
     w["prs"] = _prs(conn, w)
@@ -589,40 +818,50 @@ def finish_workout():
     return jsonify(w), 201
 
 
-@app.get("/api/workouts")
-def list_workouts():
-    conn = db.get_db()
-    try:
-        limit = max(1, min(100, int(request.args.get("limit", 20))))
-    except ValueError:
-        limit = 20
-    before = request.args.get("before") or "9999"
-    ids = [r[0] for r in conn.execute("SELECT id FROM workouts WHERE started_at < ? ORDER BY started_at DESC LIMIT ?",
-                                      (before, limit))]
+def _list(conn, where, args, limit, before):
+    ids = [r[0] for r in conn.execute(
+        f"SELECT id FROM workouts WHERE {where} AND started_at < ? ORDER BY started_at DESC LIMIT ?", (*args, before, limit))]
     out = []
     for wid in ids:
         w = _workout(conn, wid)
-        w["prs"] = len(_prs(conn, w))
-        out.append(w)
-    total = conn.execute("SELECT COUNT(*) FROM workouts").fetchone()[0]
+        w["prs"] = _prs(conn, w)
+        out.append(_social(conn, w))
+    return out
+
+
+def _limit():
+    try:
+        return max(1, min(100, int(request.args.get("limit", 20))))
+    except ValueError:
+        return 20
+
+
+@app.get("/api/workouts")
+def list_workouts():
+    conn = db.get_db()
+    out = _list(conn, "user_id = ?", (me(),), _limit(), request.args.get("before") or "9999")
+    for w in out:
+        w["prs"] = len(w["prs"])
+    total = conn.execute("SELECT COUNT(*) FROM workouts WHERE user_id = ?", (me(),)).fetchone()[0]
     return jsonify({"workouts": out, "total": total})
 
 
 @app.get("/api/workouts/<int:wid>")
 def get_workout(wid):
+    """Anyone on the server can open a workout (it's in the feed); only its owner can change it."""
     conn = db.get_db()
     w = _workout(conn, wid)
     if not w:
         return bad("not found", 404)
     w["prs"] = _prs(conn, w)
-    return jsonify(w)
+    return jsonify(_social(conn, w, full=True))
 
 
 @app.put("/api/workouts/<int:wid>")
 def edit_workout(wid):
     data = body()
     conn = db.get_db()
-    w = conn.execute("SELECT * FROM workouts WHERE id = ?", (wid,)).fetchone()
+    w = conn.execute("SELECT * FROM workouts WHERE id = ? AND user_id = ?", (wid, me())).fetchone()
     if not w:
         return bad("not found", 404)
     title = (data.get("title") or w["title"]).strip()[:60] or w["title"]
@@ -647,25 +886,110 @@ def edit_workout(wid):
 @app.delete("/api/workouts/<int:wid>")
 def delete_workout(wid):
     conn = db.get_db()
-    conn.execute("DELETE FROM workouts WHERE id = ?", (wid,))
+    conn.execute("DELETE FROM workouts WHERE id = ? AND user_id = ?", (wid, me()))
     conn.commit()
     return "", 204
 
 
 @app.post("/api/workouts/<int:wid>/routine")
 def routine_from_workout(wid):
-    """Save a past workout's exercises as a routine (handy after importing from Hevy)."""
+    """Save a workout's exercises as one of your routines (yours, or a mate's from the feed)."""
     conn = db.get_db()
     w = _workout(conn, wid)
     if not w:
         return bad("not found", 404)
     name = (body().get("name") or w["title"]).strip()[:60]
-    pos = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM routines").fetchone()[0]
-    rid = conn.execute("INSERT INTO routines (name, position) VALUES (?, ?)", (name, pos)).lastrowid
-    _save_routine_exercises(conn, rid, [{"exercise_id": e["exercise_id"], "sets": len(working(e["sets"])) or len(e["sets"])}
-                                        for e in w["exercises"]])
+    rid = _new_routine(conn, me(), name)
+    _save_routine_exercises(conn, rid, [{"exercise_id": e["exercise_id"], "sets": len(working(e["sets"])) or len(e["sets"]),
+                                         "superset": e["superset"]} for e in w["exercises"]])
     conn.commit()
     return jsonify(_routine(conn, rid)), 201
+
+
+# ---------- Social ----------
+
+@app.get("/api/feed")
+def feed():
+    """Everyone's workouts, newest first."""
+    return jsonify({"workouts": _list(db.get_db(), "1 = 1", (), _limit(), request.args.get("before") or "9999")})
+
+
+@app.put("/api/workouts/<int:wid>/like")
+def like(wid):
+    conn = db.get_db()
+    if not conn.execute("SELECT 1 FROM workouts WHERE id = ?", (wid,)).fetchone():
+        return bad("not found", 404)
+    conn.execute("INSERT OR IGNORE INTO likes (workout_id, user_id) VALUES (?, ?)", (wid, me()))
+    conn.commit()
+    return jsonify({"liked": True, "likes": conn.execute("SELECT COUNT(*) FROM likes WHERE workout_id = ?", (wid,)).fetchone()[0]})
+
+
+@app.delete("/api/workouts/<int:wid>/like")
+def unlike(wid):
+    conn = db.get_db()
+    conn.execute("DELETE FROM likes WHERE workout_id = ? AND user_id = ?", (wid, me()))
+    conn.commit()
+    return jsonify({"liked": False, "likes": conn.execute("SELECT COUNT(*) FROM likes WHERE workout_id = ?", (wid,)).fetchone()[0]})
+
+
+@app.post("/api/workouts/<int:wid>/comments")
+def add_comment(wid):
+    text = (body().get("text") or "").strip()
+    if not text or len(text) > 500:
+        return bad("Comments are 1-500 characters.")
+    conn = db.get_db()
+    if not conn.execute("SELECT 1 FROM workouts WHERE id = ?", (wid,)).fetchone():
+        return bad("not found", 404)
+    conn.execute("INSERT INTO comments (workout_id, user_id, text, created_at) VALUES (?, ?, ?, ?)",
+                 (wid, me(), text, now_local().isoformat(timespec="minutes")))
+    conn.commit()
+    return get_workout(wid)
+
+
+@app.delete("/api/comments/<int:cid>")
+def delete_comment(cid):
+    conn = db.get_db()
+    row = conn.execute("SELECT c.user_id, w.user_id AS owner FROM comments c JOIN workouts w ON w.id = c.workout_id WHERE c.id = ?",
+                       (cid,)).fetchone()
+    if row and me() in (row["user_id"], row["owner"]):
+        conn.execute("DELETE FROM comments WHERE id = ?", (cid,))
+        conn.commit()
+    return "", 204
+
+
+def _week_start():
+    today = now_local().date()
+    return (today - timedelta(days=today.weekday())).isoformat()
+
+
+@app.get("/api/people")
+def people():
+    conn = db.get_db()
+    wk = _week_start()
+    out = []
+    for u in db.rows(conn.execute("SELECT id, username, display_name, created_at FROM users ORDER BY display_name COLLATE NOCASE")):
+        u["workouts"] = conn.execute("SELECT COUNT(*) FROM workouts WHERE user_id = ?", (u["id"],)).fetchone()[0]
+        u["this_week"] = conn.execute("SELECT COUNT(*) FROM workouts WHERE user_id = ? AND started_at >= ?", (u["id"], wk)).fetchone()[0]
+        u["last_workout"] = conn.execute("SELECT MAX(started_at) FROM workouts WHERE user_id = ?", (u["id"],)).fetchone()[0]
+        u["routines"] = conn.execute("SELECT COUNT(*) FROM routines WHERE user_id = ?", (u["id"],)).fetchone()[0]
+        u["me"] = u["id"] == me()
+        out.append(u)
+    return jsonify(out)
+
+
+@app.get("/api/people/<int:uid>")
+def person(uid):
+    """A mate's page: their routines and recent workouts. Never their body log or photos."""
+    conn = db.get_db()
+    u = _user_row(conn, uid)
+    if not u:
+        return bad("not found", 404)
+    u.pop("is_admin", None)
+    u["routines"] = _routines_of(conn, uid)
+    u["recent"] = _list(conn, "user_id = ?", (uid,), 10, "9999")
+    u["workouts"] = conn.execute("SELECT COUNT(*) FROM workouts WHERE user_id = ?", (uid,)).fetchone()[0]
+    u["me"] = uid == me()
+    return jsonify(u)
 
 
 # ---------- Exercise history, graphs and records ----------
@@ -679,7 +1003,7 @@ def exercise_history(eid):
     ex = dict(ex)
     sets = db.rows(conn.execute(
         "SELECT s.*, w.started_at, w.title FROM workout_sets s JOIN workouts w ON w.id = s.workout_id "
-        "WHERE s.exercise_id = ? ORDER BY w.started_at, s.set_index", (eid,)))
+        "WHERE s.exercise_id = ? AND w.user_id = ? ORDER BY w.started_at, s.set_index", (eid, me())))
     sessions = []
     for s in sets:
         if not sessions or sessions[-1]["workout_id"] != s["workout_id"]:
@@ -699,7 +1023,6 @@ def exercise_history(eid):
     for k in best_so_far:
         when = next(s for s in sessions if s.get(k) == best_so_far[k])
         recs[k] = {"name": RECORD_NAMES[k], "value": best_so_far[k], "date": when["date"]}
-    # Best weight for each rep count (Hevy's "set records")
     by_reps = {}
     for s in working(sets):
         if s["weight_kg"] and s["reps"] and s["reps"] <= 15:
@@ -708,6 +1031,13 @@ def exercise_history(eid):
                 by_reps[s["reps"]] = {"reps": s["reps"], "weight_kg": s["weight_kg"], "date": s["started_at"][:10]}
     return jsonify({"exercise": ex, "sessions": sessions, "records": recs,
                     "rep_records": [by_reps[k] for k in sorted(by_reps)]})
+
+
+def _muscle_sets(conn, lo, hi="9999"):
+    return db.rows(conn.execute(
+        "SELECT e.muscle, COUNT(*) AS sets FROM workout_sets s JOIN workouts w ON w.id = s.workout_id "
+        "JOIN exercises e ON e.id = s.exercise_id WHERE w.user_id = ? AND w.started_at >= ? AND w.started_at < ? "
+        "AND s.set_type != 'warmup' GROUP BY e.muscle ORDER BY sets DESC", (me(), lo, hi)))
 
 
 @app.get("/api/stats")
@@ -720,14 +1050,9 @@ def stats():
         lo = monday - timedelta(weeks=i)
         hi = lo + timedelta(days=7)
         ws = [_workout(conn, r[0]) for r in conn.execute(
-            "SELECT id FROM workouts WHERE started_at >= ? AND started_at < ?", (lo.isoformat(), hi.isoformat()))]
+            "SELECT id FROM workouts WHERE user_id = ? AND started_at >= ? AND started_at < ?", (me(), lo.isoformat(), hi.isoformat()))]
         weeks.append({"week": lo.isoformat(), "workouts": len(ws), "volume_kg": sum(w["volume_kg"] for w in ws),
                       "minutes": sum(w["duration_min"] for w in ws)})
-    since = (today - timedelta(days=30)).isoformat()
-    muscles = db.rows(conn.execute(
-        "SELECT e.muscle, COUNT(*) AS sets FROM workout_sets s JOIN workouts w ON w.id = s.workout_id "
-        "JOIN exercises e ON e.id = s.exercise_id WHERE w.started_at >= ? AND s.set_type != 'warmup' "
-        "GROUP BY e.muscle ORDER BY sets DESC", (since,)))
     streak = 0
     for wk in reversed(weeks):
         if wk["workouts"]:
@@ -736,15 +1061,69 @@ def stats():
             continue  # this week isn't over yet
         else:
             break
-    total = conn.execute("SELECT COUNT(*) FROM workouts").fetchone()[0]
-    return jsonify({"weeks": weeks, "muscles_30d": muscles, "week_streak": streak, "total_workouts": total})
+    total = conn.execute("SELECT COUNT(*) FROM workouts WHERE user_id = ?", (me(),)).fetchone()[0]
+    first = conn.execute("SELECT MIN(started_at) FROM workouts WHERE user_id = ?", (me(),)).fetchone()[0]
+    return jsonify({"weeks": weeks, "week_streak": streak, "total_workouts": total,
+                    "muscles_7d": _muscle_sets(conn, (today - timedelta(days=6)).isoformat()),
+                    "muscles_30d": _muscle_sets(conn, (today - timedelta(days=29)).isoformat()),
+                    "first_year": int(first[:4]) if first else None})
 
 
-# ---------- Body: measurements and photos ----------
+# ---------- Yearly recap ----------
+
+@app.get("/api/recap")
+def recap():
+    conn = db.get_db()
+    try:
+        year = int(request.args.get("year") or now_local().year)
+    except ValueError:
+        return bad("year must be a number")
+    lo, hi = f"{year}-01-01", f"{year + 1}-01-01"
+    ids = [r[0] for r in conn.execute(
+        "SELECT id FROM workouts WHERE user_id = ? AND started_at >= ? AND started_at < ? ORDER BY started_at", (me(), lo, hi))]
+    ws = [_workout(conn, i) for i in ids]
+    if not ws:
+        return jsonify({"year": year, "workouts": 0})
+    by_month, by_day, hours, weeks = [0] * 12, [0] * 7, [0] * 24, set()
+    for w in ws:
+        d = datetime.fromisoformat(w["started_at"])
+        by_month[d.month - 1] += 1
+        by_day[d.weekday()] += 1
+        hours[d.hour] += 1
+        weeks.add(d.isocalendar()[:2])
+    best = run = 0  # longest run of weeks in a row with a workout
+    prev = None
+    for wk in sorted(weeks):
+        mon = datetime.fromisocalendar(wk[0], wk[1], 1)
+        run = run + 1 if prev and (mon - prev).days == 7 else 1
+        best = max(best, run)
+        prev = mon
+    ex_count, by_ex = {}, {}
+    for w in ws:
+        for e in w["exercises"]:
+            ex_count[e["name"]] = ex_count.get(e["name"], 0) + 1
+            if e["kind"] == "weight":
+                r = records(e["sets"], "weight").get("e1rm")
+                if r:
+                    by_ex.setdefault(e["name"], []).append(r)
+    gains = [{"exercise": n, "from": v[0], "to": max(v), "pct": round(100 * (max(v) - v[0]) / v[0])}
+             for n, v in by_ex.items() if len(v) >= 3 and max(v) > v[0]]
+    gains.sort(key=lambda x: -x["pct"])
+    days = ["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"]
+    return jsonify({
+        "year": year, "workouts": len(ws), "minutes": sum(w["duration_min"] for w in ws),
+        "volume_kg": sum(w["volume_kg"] for w in ws), "sets": sum(w["set_count"] for w in ws),
+        "prs": sum(len(_prs(conn, w)) for w in ws), "week_streak": best, "weeks_trained": len(weeks),
+        "by_month": by_month, "favourite_day": days[by_day.index(max(by_day))], "favourite_hour": hours.index(max(hours)),
+        "top_exercises": [{"name": n, "times": c} for n, c in sorted(ex_count.items(), key=lambda x: -x[1])[:5]],
+        "gains": gains[:3], "first": ws[0]["started_at"][:10], "muscles": _muscle_sets(conn, lo, hi)})
+
+
+# ---------- Body: measurements and photos (private to each person) ----------
 
 @app.get("/api/measurements")
 def list_measurements():
-    return jsonify(db.rows(db.get_db().execute("SELECT * FROM measurements ORDER BY date DESC, id DESC")))
+    return jsonify(db.rows(db.get_db().execute("SELECT * FROM measurements WHERE user_id = ? ORDER BY date DESC, id DESC", (me(),))))
 
 
 def _measure_fields(data):
@@ -768,6 +1147,7 @@ def add_measurement():
         f = _measure_fields(body())
     except ValueError as e:
         return bad(str(e))
+    f["user_id"] = me()
     conn = db.get_db()
     cur = conn.execute(f"INSERT INTO measurements ({', '.join(f)}) VALUES ({', '.join('?' * len(f))})", tuple(f.values()))
     conn.commit()
@@ -781,7 +1161,7 @@ def edit_measurement(mid):
     except ValueError as e:
         return bad(str(e))
     conn = db.get_db()
-    conn.execute(f"UPDATE measurements SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ?", (*f.values(), mid))
+    conn.execute(f"UPDATE measurements SET {', '.join(f'{k} = ?' for k in f)} WHERE id = ? AND user_id = ?", (*f.values(), mid, me()))
     conn.commit()
     return jsonify({"id": mid, **f})
 
@@ -789,14 +1169,14 @@ def edit_measurement(mid):
 @app.delete("/api/measurements/<int:mid>")
 def delete_measurement(mid):
     conn = db.get_db()
-    conn.execute("DELETE FROM measurements WHERE id = ?", (mid,))
+    conn.execute("DELETE FROM measurements WHERE id = ? AND user_id = ?", (mid, me()))
     conn.commit()
     return "", 204
 
 
 @app.get("/api/photos")
 def list_photos():
-    return jsonify(db.rows(db.get_db().execute("SELECT * FROM photos ORDER BY date DESC, id DESC")))
+    return jsonify(db.rows(db.get_db().execute("SELECT * FROM photos WHERE user_id = ? ORDER BY date DESC, id DESC", (me(),))))
 
 
 def _store_photo(data):
@@ -821,20 +1201,23 @@ def add_photo():
     date = request.form.get("date") or now_local().date().isoformat()
     try:
         datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        return bad("date must be YYYY-MM-DD")
+    try:
         name = _store_photo(f.read())
     except ValueError as e:
-        return bad(str(e) if "photo" in str(e) else "date must be YYYY-MM-DD")
+        return bad(str(e))
     pose = request.form.get("pose") if request.form.get("pose") in ("Front", "Side", "Back", "Other") else "Front"
     conn = db.get_db()
-    cur = conn.execute("INSERT INTO photos (date, filename, pose, notes) VALUES (?, ?, ?, ?)",
-                       (date, name, pose, (request.form.get("notes") or "").strip()[:300] or None))
+    cur = conn.execute("INSERT INTO photos (date, filename, pose, notes, user_id) VALUES (?, ?, ?, ?, ?)",
+                       (date, name, pose, (request.form.get("notes") or "").strip()[:300] or None, me()))
     conn.commit()
     return jsonify({"id": cur.lastrowid, "date": date, "filename": name, "pose": pose}), 201
 
 
 @app.get("/api/photos/<int:pid>/image")
 def photo_image(pid):
-    row = db.get_db().execute("SELECT filename FROM photos WHERE id = ?", (pid,)).fetchone()
+    row = db.get_db().execute("SELECT filename FROM photos WHERE id = ? AND user_id = ?", (pid, me())).fetchone()
     if not row:
         return bad("not found", 404)
     resp = send_from_directory(db.PHOTO_DIR, row[0], mimetype="image/jpeg")
@@ -845,7 +1228,7 @@ def photo_image(pid):
 @app.delete("/api/photos/<int:pid>")
 def delete_photo(pid):
     conn = db.get_db()
-    row = conn.execute("SELECT filename FROM photos WHERE id = ?", (pid,)).fetchone()
+    row = conn.execute("SELECT filename FROM photos WHERE id = ? AND user_id = ?", (pid, me())).fetchone()
     if row:
         try:
             os.remove(os.path.join(db.PHOTO_DIR, row[0]))
@@ -864,7 +1247,7 @@ def import_hevy():
     if not f:
         return bad("No file sent")
     try:
-        result = hevy.import_into(db.get_db(), f.read())
+        result = hevy.import_into(db.get_db(), f.read(), me())
     except ValueError as e:
         return bad(str(e))
     return jsonify(result)
@@ -872,23 +1255,23 @@ def import_hevy():
 
 @app.get("/api/export.csv")
 def export_csv():
-    """Everything, in Hevy's format, so it can go back into Hevy or a spreadsheet."""
+    """Your workouts, in Hevy's format, so they can go back into Hevy or a spreadsheet."""
     conn = db.get_db()
     out = io.StringIO()
     wr = csv.writer(out)
     wr.writerow(["title", "start_time", "end_time", "description", "exercise_title", "superset_id", "exercise_notes",
                  "set_index", "set_type", "weight_kg", "reps", "distance_km", "duration_seconds", "rpe"])
     types = {"normal": "normal", "warmup": "warmup", "drop": "dropset", "failure": "failure"}
+    blank = lambda v: "" if v is None else v  # noqa: E731
+    fmt = lambda t: datetime.fromisoformat(t).strftime("%d %b %Y, %H:%M")  # noqa: E731
     for s in conn.execute(
             "SELECT w.title, w.started_at, w.ended_at, w.notes, e.name, s.* FROM workout_sets s "
             "JOIN workouts w ON w.id = s.workout_id JOIN exercises e ON e.id = s.exercise_id "
-            "ORDER BY w.started_at, s.ex_position, s.set_index"):
-        fmt = lambda t: datetime.fromisoformat(t).strftime("%d %b %Y, %H:%M")  # noqa: E731
-        wr.writerow([s["title"], fmt(s["started_at"]), fmt(s["ended_at"]), s["notes"] or "", s["name"], "",
+            "WHERE w.user_id = ? ORDER BY w.started_at, s.ex_position, s.set_index", (me(),)):
+        sup = "ABCDEFGHIJ".find(s["superset"]) if s["superset"] else -1
+        wr.writerow([s["title"], fmt(s["started_at"]), fmt(s["ended_at"]), s["notes"] or "", s["name"], sup if sup >= 0 else "",
                      s["exercise_notes"] or "", s["set_index"], types.get(s["set_type"], "normal"),
-                     s["weight_kg"] if s["weight_kg"] is not None else "", s["reps"] if s["reps"] is not None else "",
-                     s["distance_km"] if s["distance_km"] is not None else "",
-                     s["duration_sec"] if s["duration_sec"] is not None else "", s["rpe"] if s["rpe"] is not None else ""])
+                     blank(s["weight_kg"]), blank(s["reps"]), blank(s["distance_km"]), blank(s["duration_sec"]), blank(s["rpe"])])
     return Response(out.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f"attachment; filename=kintore-{now_local().date()}.csv"})
 
@@ -897,7 +1280,9 @@ def export_csv():
 
 @app.get("/api/settings")
 def get_settings():
-    out = {k: setting(k) for k in DEFAULTS}
+    out = {k: user_setting(k) for k in USER_DEFAULTS}
+    out.update({k: server_setting(k) for k in SERVER_DEFAULTS})
+    out["is_admin"] = is_admin()
     out["yotei_linked"] = bool(os.getenv("YOTEI_URL") and os.getenv("YOTEI_TOKEN"))
     try:
         out["version"] = subprocess.run(["git", "log", "-1", "--format=%h %cd", "--date=short"], capture_output=True,
@@ -912,35 +1297,36 @@ def put_settings():
     data = body()
     conn = db.get_db()
     for k, v in data.items():
-        if k not in DEFAULTS:
-            continue
         v = str(v or "").strip()
         if k == "bar_kg":
             try:
                 v = str(_num(v, 0, 100))
             except ValueError as e:
                 return bad(str(e))
-        if k == "plates":
+        elif k == "plates":
             try:
                 plates = sorted({float(p) for p in v.replace(" ", "").split(",") if p}, reverse=True)
             except ValueError:
                 return bad("plates must be numbers separated by commas")
             v = ",".join(f"{p:g}" for p in plates)
-        if k == "default_rest":
+        elif k == "default_rest":
             try:
                 v = str(int(_num(v, 0, 900, int)))
             except (ValueError, TypeError):
                 return bad("default rest must be seconds")
-        if k in ("yotei_url", "hub_url") and v and not v.startswith(("http://", "https://")):
-            return bad(f"{k} must start with http:// or https://")
-        conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (k, v))
+        if k in USER_DEFAULTS:
+            put_user_setting(k, v)
+        elif k in SERVER_DEFAULTS and is_admin():
+            if v and not v.startswith(("http://", "https://")):
+                return bad(f"{k} must start with http:// or https://")
+            conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (k, v))
     conn.commit()
     return get_settings()
 
 
 @app.cli.command("seed")
 def seed_command():
-    """Add the starting exercises and the four routines (safe to run again)."""
+    """Add the starting exercises and the owner's four routines (safe to run again)."""
     conn = db.connect()
     n = seed.seed(conn)
     conn.close()

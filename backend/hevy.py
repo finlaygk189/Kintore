@@ -59,7 +59,8 @@ def read(data):
             "notes": row.get("description") or None, "exercises": []})
         name = row["exercise_title"]
         if not w["exercises"] or w["exercises"][-1]["name"] != name:
-            w["exercises"].append({"name": name, "notes": row.get("exercise_notes") or None, "sets": []})
+            w["exercises"].append({"name": name, "notes": row.get("exercise_notes") or None,
+                                   "superset_raw": row.get("superset_id") or None, "sets": []})
         weight = num(row.get("weight_kg"))
         if weight is None and num(row.get("weight_lbs")) is not None:
             weight = round(num(row["weight_lbs"]) * LB, 2)
@@ -76,17 +77,22 @@ def read(data):
     return sorted(workouts.values(), key=lambda w: w["started_at"])
 
 
-def import_into(conn, data):
+def import_into(conn, data, user_id=1):
     """Add workouts that aren't already there (same start time and title). Returns counts."""
     found = read(data)
     added = skipped = sets = 0
     new_exercises = set()
     for w in found:
-        if conn.execute("SELECT 1 FROM workouts WHERE started_at = ? AND title = ?", (w["started_at"], w["title"])).fetchone():
+        if conn.execute("SELECT 1 FROM workouts WHERE started_at = ? AND title = ? AND user_id = ?",
+                        (w["started_at"], w["title"], user_id)).fetchone():
             skipped += 1
             continue
-        wid = conn.execute("INSERT INTO workouts (title, started_at, ended_at, notes, source) VALUES (?, ?, ?, ?, 'hevy')",
-                           (w["title"], w["started_at"], w["ended_at"], w["notes"])).lastrowid
+        wid = conn.execute("INSERT INTO workouts (title, started_at, ended_at, notes, source, user_id) VALUES (?, ?, ?, ?, 'hevy', ?)",
+                           (w["title"], w["started_at"], w["ended_at"], w["notes"], user_id)).lastrowid
+        letters = {}  # Hevy numbers supersets 0, 1, 2…; Kintore labels them A, B, C…
+        for ex in w["exercises"]:
+            if ex["superset_raw"] is not None and ex["superset_raw"] not in letters:
+                letters[ex["superset_raw"]] = "ABCDEFGHIJ"[len(letters) % 10]
         for pos, ex in enumerate(w["exercises"]):
             row = conn.execute("SELECT id FROM exercises WHERE name = ?", (ex["name"],)).fetchone()
             if row:
@@ -102,9 +108,9 @@ def import_into(conn, data):
             for i, s in enumerate(ex["sets"]):
                 conn.execute(
                     "INSERT INTO workout_sets (workout_id, exercise_id, ex_position, set_index, set_type, weight_kg, reps, rpe, "
-                    "distance_km, duration_sec, exercise_notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "distance_km, duration_sec, exercise_notes, superset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (wid, eid, pos, i, s["set_type"], s["weight_kg"], s["reps"], s["rpe"], s["distance_km"],
-                     s["duration_sec"], ex["notes"] if i == 0 else None))
+                     s["duration_sec"], ex["notes"] if i == 0 else None, letters.get(ex["superset_raw"])))
                 sets += 1
         added += 1
     conn.commit()

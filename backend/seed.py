@@ -156,16 +156,16 @@ def guess(name):
     return muscle, equipment
 
 
-def seed(conn):
+def seed(conn, routines_for=1):
     """Add the library and routines. Safe to run again: nothing already there is touched."""
     added = 0
     for name, muscle, equipment, kind, rest in EXERCISES:
         cur = conn.execute("INSERT OR IGNORE INTO exercises (name, muscle, equipment, kind, rest_sec) VALUES (?, ?, ?, ?, ?)",
                            (name, muscle, equipment, kind, rest))
         added += cur.rowcount
-    if not conn.execute("SELECT 1 FROM routines LIMIT 1").fetchone():
+    if routines_for and not conn.execute("SELECT 1 FROM routines WHERE user_id = ?", (routines_for,)).fetchone():
         for pos, (rname, items) in enumerate(ROUTINES):
-            rid = conn.execute("INSERT INTO routines (name, position) VALUES (?, ?)", (rname, pos)).lastrowid
+            rid = conn.execute("INSERT INTO routines (name, position, user_id) VALUES (?, ?, ?)", (rname, pos, routines_for)).lastrowid
             for i, (ex, sets, reps) in enumerate(items):
                 eid = conn.execute("SELECT id FROM exercises WHERE name = ?", (ex,)).fetchone()[0]
                 conn.execute("INSERT INTO routine_exercises (routine_id, exercise_id, position, sets, reps) VALUES (?, ?, ?, ?, ?)",

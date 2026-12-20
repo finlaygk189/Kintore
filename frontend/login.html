@@ -20,7 +20,11 @@
 <main class="wrap" style="max-width: 420px; padding-top: calc(60px + env(safe-area-inset-top))">
   <div class="brand">筋トレ Kintore</div>
   <h1 style="margin-bottom: 20px">Log in</h1>
-  <form id="form" class="section">
+  <form id="form" class="form">
+    <div class="field">
+      <label for="username">Username <span style="font-weight:400">(leave empty if it's your server)</span></label>
+      <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false">
+    </div>
     <div class="field">
       <label for="password">Password</label>
       <input id="password" type="password" autocomplete="current-password" required autofocus>
@@ -37,10 +41,10 @@
     const res = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: document.getElementById("password").value }),
+      body: JSON.stringify({ username: document.getElementById("username").value, password: document.getElementById("password").value }),
     });
     if (res.ok) location.href = "/" + location.search;
-    else error.textContent = "That password didn't work.";
+    else error.textContent = "That name and password didn't match.";
   });
 </script>
 </body>

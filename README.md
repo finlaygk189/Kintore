@@ -10,6 +10,10 @@ A free, private gym tracker in the style of Hevy, with everything Hevy charges P
 - **Graphs.** Unlimited history: 1RM, heaviest, volume and reps over 3 months, a year or all time. Also workouts a week and a week streak.
 - **Body.** Weight, body fat and tape measurements with graphs. Progress photos too: they're shrunk, location data is removed, they're kept on the server behind the login, and you can compare two side by side.
 - **Hevy import.** In Hevy, export your workouts as CSV and pick the file in Settings. Running it again only adds new workouts. You can export everything back out in the same format.
+- **Supersets.** Link exercises in a routine or mid-workout. The rest timer waits until you've done the last exercise in the superset.
+- **Muscle heatmap.** A front and back body showing how many sets each muscle got in the last 7 days.
+- **Yearly recap.** Workouts, hours, tonnes lifted, PRs, longest streak, favourite day, biggest gains, most-done exercises.
+- **Social.** Invite mates with a one-use link from Settings › People. They get their own login, history and routines. The Social tab has a feed of everyone's workouts with PRs, likes and comments, plus a People page where you can copy a mate's routine. Body measurements and photos stay private to each person. Mates need to be on your Tailscale: share the machine with them from the Tailscale admin console.
 - **Yotei.** Finishing a workout ticks that day's gym session in Yotei, named after the routine, so the split carries on correctly. Yotei's gym sessions get a "Start in Kintore" button.
 
 ## Running it
@@ -21,7 +25,7 @@ cd ~ && git clone https://github.com/finlaygk189/Kintore.git
 cd Kintore && bash deploy/setup.sh
 ```
 
-It uses Yotei's password, links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5070. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update (and its Update now button) keeps it up to date.
+You log in with Yotei's password (leave the username box empty); mates use their username and password. Setup links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5070. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update (and its Update now button) keeps it up to date.
 
 On a PC, for trying things out:
 

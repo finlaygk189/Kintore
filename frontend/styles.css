@@ -61,7 +61,7 @@ h1 { margin: 2px 0 0; font-size: 26px; font-weight: 800; letter-spacing: -0.02em
 .icon-btn { width: 44px; height: 44px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); display: inline-flex; align-items: center; justify-content: center; color: var(--ink); text-decoration: none; flex: none; }
 
 /* Bottom tabs */
-.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: var(--card); border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(4, 1fr); padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
+.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: var(--card); border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(5, 1fr); padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
 .tabbar button { border: none; background: none; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0; font-size: 11px; font-weight: 600; color: var(--muted); min-height: 48px; }
 .tabbar button svg.i { width: 22px; height: 22px; }
 .tabbar button[aria-current="page"] { color: var(--accent-text); }
@@ -245,3 +245,45 @@ dialog.sheet::backdrop { background: rgba(0,0,0,0.45); }
   .photos { grid-template-columns: repeat(5, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Social */
+.post { background: var(--card); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.post-head { display: flex; align-items: center; gap: 10px; }
+.avatar { width: 38px; height: 38px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px; flex: none; }
+.post-head .who { font-weight: 700; font-size: 15px; }
+.post-head .when { font-size: 12px; color: var(--muted); }
+.post h3 { margin: 0; font-size: 17px; }
+.post .open { border: none; background: none; padding: 0; text-align: left; display: flex; flex-direction: column; gap: 6px; color: inherit; }
+.post-actions { display: flex; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.post-actions button { flex: 1; min-height: 40px; border: none; border-radius: 10px; background: var(--soft); font-weight: 700; font-size: 14px; color: var(--ink); display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.post-actions button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.comment { font-size: 14px; line-height: 1.4; }
+.comment b { margin-right: 4px; }
+.comment .del { border: none; background: none; color: var(--muted); font-size: 12px; padding: 2px 6px; }
+.person { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: none; border-bottom: 1px solid var(--line); background: none; width: 100%; text-align: left; min-height: 60px; }
+.person:last-child { border-bottom: none; }
+.person .txt { flex: 1; min-width: 0; }
+.copy-box { display: flex; gap: 8px; }
+.copy-box input { flex: 1; height: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); padding: 0 10px; font-size: 13px; }
+.copy-box button { width: auto; padding: 0 14px; min-height: 44px; }
+
+/* Supersets */
+.ex.ss { border-left: 4px solid var(--ss, #6B44C4); }
+.ss-tag { display: inline-block; font-size: 11px; font-weight: 800; color: #fff; background: var(--ss, #6B44C4); border-radius: 6px; padding: 1px 6px; margin-right: 6px; vertical-align: 2px; }
+
+/* Heatmap */
+.heat { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.heat svg { width: 100%; height: auto; }
+.heat .label { text-align: center; font-size: 11px; color: var(--muted); font-weight: 600; }
+.heat-key { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+.heat-key span.sw { width: 14px; height: 10px; border-radius: 3px; display: inline-block; }
+
+/* Recap */
+.recap { display: flex; flex-direction: column; gap: 10px; }
+.recap-hero { background: linear-gradient(135deg, var(--accent), #7C2D12); color: #fff; border-radius: 18px; padding: 20px; }
+.recap-hero .big { font-size: 46px; font-weight: 800; line-height: 1; }
+.recap-hero p { margin: 6px 0 0; opacity: 0.9; }
+.recap-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.recap-card { background: var(--card); border-radius: 14px; padding: 12px; }
+.recap-card .v { font-size: 22px; font-weight: 800; }
+.recap-card .k { font-size: 12px; color: var(--muted); }

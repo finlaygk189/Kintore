@@ -92,7 +92,55 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- People. The first one is the server's owner, who logs in with the password in .env.
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT NOT NULL,
+    password_hash TEXT,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS invites (
+    code TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value TEXT,
+    PRIMARY KEY (user_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS likes (
+    workout_id INTEGER NOT NULL REFERENCES workouts(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (workout_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY,
+    workout_id INTEGER NOT NULL REFERENCES workouts(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
+
+# Columns added after the first version. Existing rows belong to the owner (user 1).
+MIGRATIONS = [
+    ("routines", "user_id", "INTEGER NOT NULL DEFAULT 1"),
+    ("workouts", "user_id", "INTEGER NOT NULL DEFAULT 1"),
+    ("measurements", "user_id", "INTEGER NOT NULL DEFAULT 1"),
+    ("photos", "user_id", "INTEGER NOT NULL DEFAULT 1"),
+    ("routine_exercises", "superset", "TEXT"),
+    ("workout_sets", "superset", "TEXT"),
+]
 
 
 def connect(path=None):
@@ -119,6 +167,23 @@ def init_db():
     os.makedirs(PHOTO_DIR, exist_ok=True)
     conn = connect()
     conn.executescript(SCHEMA)
+    for table, col, kind in MIGRATIONS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if col not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+    conn.execute("CREATE INDEX IF NOT EXISTS workouts_user ON workouts(user_id, started_at)")
+    if not conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+        conn.execute("INSERT INTO users (id, username, display_name, is_admin, created_at) VALUES (1, 'me', 'Me', 1, datetime('now'))")
+    # The workout in progress used to be one shared setting; it's per person now.
+    old = conn.execute("SELECT value FROM settings WHERE key = 'draft'").fetchone()
+    if old:
+        conn.execute("INSERT OR IGNORE INTO user_settings (user_id, key, value) VALUES (1, 'draft', ?)", (old[0],))
+        conn.execute("DELETE FROM settings WHERE key = 'draft'")
+    for k in ("bar_kg", "plates", "default_rest"):
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (k,)).fetchone()
+        if row:
+            conn.execute("INSERT OR IGNORE INTO user_settings (user_id, key, value) VALUES (1, ?, ?)", (k, row[0]))
+            conn.execute("DELETE FROM settings WHERE key = ?", (k,))
     conn.commit()
     conn.close()
 
