@@ -1343,6 +1343,61 @@ def put_settings():
     return get_settings()
 
 
+# ---------- Updating (owner only) ----------
+# If Yotei is on this server its update script updates everything (Yotei, Kintore, the hub and Sekai);
+# otherwise Kintore updates itself.
+
+APP_DIR = os.path.dirname(FRONTEND)
+
+
+def _update_script():
+    yotei = os.path.join(os.getenv("YOTEI_DIR") or os.path.expanduser("~/Yotei"), "deploy", "update.sh")
+    if os.path.exists(yotei):
+        return yotei, os.path.expanduser("~/yotei-update.log")
+    return os.path.join(APP_DIR, "deploy", "update.sh"), os.path.expanduser("~/kintore-update.log")
+
+
+def _git(*args):
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=5, cwd=APP_DIR).stdout.strip()
+    except Exception:
+        return ""
+
+
+@app.get("/api/version")
+def version():
+    out = {"commit": _git("rev-parse", "--short", "HEAD"), "message": _git("log", "-1", "--format=%s"),
+           "date": _git("log", "-1", "--format=%cs"), "log": []}
+    if is_admin():
+        try:
+            with open(_update_script()[1], encoding="utf-8", errors="replace") as f:
+                out["log"] = f.read().splitlines()[-12:]
+        except OSError:
+            pass
+    return jsonify(out)
+
+
+@app.post("/api/update")
+def update_now():
+    """Run the update as its own job, so it carries on while Kintore restarts."""
+    if not is_admin():
+        return bad("Only the server's owner can update it.", 403)
+    script, log = _update_script()
+    import getpass
+    cmd = ["sudo", "-n", "systemd-run", "--no-block", "--collect", f"--unit=kintore-update-{int(time.time())}",
+           "-p", f"User={getpass.getuser()}", "-p", f"StandardOutput=append:{log}", "-p", f"StandardError=append:{log}",
+           "/bin/bash", script]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip())
+    except Exception:
+        # Without admin rights, run it directly. It may stop when Kintore restarts; the 04:00 update finishes the job.
+        with open(log, "a") as f:
+            subprocess.Popen(["/bin/bash", script], stdout=f, stderr=f, start_new_session=True, cwd=APP_DIR)
+    return jsonify({"started": True, "commit": _git("rev-parse", "--short", "HEAD")}), 202
+
+
 @app.cli.command("seed")
 def seed_command():
     """Add the starting exercises and the owner's four routines (safe to run again)."""

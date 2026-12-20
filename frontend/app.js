@@ -1519,9 +1519,48 @@ async function openSettings() {
       try { for (const k of await caches.keys()) if (k.endsWith('-data')) await caches.delete(k); } catch { /* */ }
       location.href = '/login';
     } }, 'Log out'),
-    h('p', { class: 'hint' }, `Version ${st.version || 'unknown'}. Updates with Yotei's nightly update.`));
+    st.is_admin ? updateSection(st) : h('p', { class: 'hint' }, `Version ${st.version || 'unknown'}.`));
 }
 document.getElementById('settings-btn').addEventListener('click', openSettings);
+
+// Owner only: update the server (Kintore, Yotei, the hub and Sekai) and reload when the new version is running.
+function updateSection(st) {
+  const log = h('pre', { class: 'update-log', hidden: true });
+  const status = h('p', { class: 'hint' }, `Running ${st.version || 'unknown'}. The server also updates itself every night at 04:00.`);
+  const btn = h('button', { class: 'primary', onclick: async () => {
+    let before;
+    try { before = (await api('/api/version')).commit; } catch (e) { toast(e.message); return; }
+    try { await api('/api/update', { method: 'POST' }); } catch (e) { toast(e.message); return; }
+    btn.disabled = true; btn.textContent = 'Updating…';
+    status.textContent = 'Getting the latest versions. Kintore restarts if there is something new; this page reloads by itself.';
+    log.hidden = false;
+    const started = Date.now();
+    const poll = async () => {
+      let v = null;
+      try { v = await api('/api/version'); } catch { /* restarting */ }
+      if (v) {
+        fill(log, v.log.join('\n'));
+        if (v.commit && v.commit !== before) {
+          status.textContent = `Updated to ${v.commit}: ${v.message}. Reloading…`;
+          try { for (const k of await caches.keys()) if (!k.endsWith('-data')) await caches.delete(k); } catch { /* */ }
+          setTimeout(() => location.reload(), 1200);
+          return;
+        }
+        const lastStart = v.log.map((l) => l.startsWith('=== Update started')).lastIndexOf(true);
+        const finished = lastStart >= 0 && v.log.slice(lastStart).some((l) => l.startsWith('=== Done'));
+        if (finished && Date.now() - started > 6000) {
+          status.textContent = 'All done. Everything was already up to date, or see the log below.';
+          btn.disabled = false; btn.textContent = 'Update now';
+          return;
+        }
+      }
+      if (Date.now() - started > 4 * 60000) { status.textContent = 'Still going. Check back in a few minutes.'; btn.disabled = false; btn.textContent = 'Update now'; return; }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 3000);
+  } }, 'Update now');
+  return [h('div', { class: 'section-title' }, 'Update'), status, btn, log];
+}
 
 function setHubLink() {
   document.getElementById('hub-link').href = state.settings.hub_url || `http://${location.hostname}:8000`;

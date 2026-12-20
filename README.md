@@ -28,7 +28,7 @@ cd ~ && git clone https://github.com/finlaygk189/Kintore.git
 cd Kintore && bash deploy/setup.sh
 ```
 
-You log in with Yotei's password (leave the username box empty); mates use their username and password. Setup links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5070. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update (and its Update now button) keeps it up to date.
+You log in with Yotei's password (leave the username box empty); mates use their username and password. Setup links the two apps, adds a hub tile, backs up nightly at 03:40 to `~/kintore-backups`, and serves on port 5070. With Tailscale HTTPS certificates on, it's also at `https://<machine>.<tailnet>.ts.net:8445`. Yotei's 04:00 update keeps it up to date, and Settings › Update › Update now (owner only) updates the whole server straight away.
 
 On a PC, for trying things out:
 
