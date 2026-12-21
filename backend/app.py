@@ -183,9 +183,32 @@ def _user_row(conn, uid):
     return dict(r) if r else None
 
 
+SEKAI_FRIENDS = os.environ.get("SEKAI_FRIENDS", "/opt/sekai/friends")
+
+
+def sekai_link(u):
+    """Where this person's own Sekai lives, for the apps menu: the main one for the owner, or the copy
+    made with `sekai-friend add <name>` under their username or first name."""
+    host = request.host.rsplit(":", 1)[0] if not request.host.startswith("[") else request.host.split("]")[0] + "]"
+    if u["id"] == 1:
+        return f"http://{host}/"
+    first = (u.get("display_name") or "").split(" ")[0].lower()
+    for name in dict.fromkeys(n for n in (u["username"], first) if n):
+        try:
+            with open(os.path.join(SEKAI_FRIENDS, f"{name}.env")) as f:
+                env = dict(line.strip().split("=", 1) for line in f if "=" in line)
+        except (OSError, ValueError):
+            continue
+        if env.get("APP_ORIGIN", "").startswith("https://"):
+            return env["APP_ORIGIN"] + "/"
+    return ""
+
+
 @app.get("/api/me")
 def get_me():
-    return jsonify(_user_row(db.get_db(), me()))
+    u = dict(_user_row(db.get_db(), me()))
+    u["sekai_url"] = sekai_link(u)
+    return jsonify(u)
 
 
 USERNAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789_.-")

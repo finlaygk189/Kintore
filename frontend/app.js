@@ -1452,16 +1452,6 @@ async function openSettings() {
   const st = await run(() => api('/api/settings'));
   if (!st) return;
   state.settings = st;
-  const bar = h('input', { type: 'number', inputmode: 'decimal', step: '0.5', value: st.bar_kg });
-  const plates = h('input', { type: 'text', value: st.plates });
-  const rest = h('input', { type: 'number', inputmode: 'numeric', value: st.default_rest });
-  const yotei = h('input', { type: 'url', value: st.yotei_url, placeholder: `http://${location.hostname}:5050` });
-  const hub = h('input', { type: 'url', value: st.hub_url, placeholder: `http://${location.hostname}:8000` });
-  const theme = select([['auto', 'Same as my phone'], ['light', 'Light'], ['dark', 'Dark']], (() => { try { return localStorage.getItem('kintore:theme') || 'auto'; } catch { return 'auto'; } })());
-  theme.addEventListener('change', () => {
-    try { if (theme.value === 'auto') localStorage.removeItem('kintore:theme'); else localStorage.setItem('kintore:theme', theme.value); } catch { /* */ }
-    if (theme.value === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme.value;
-  });
   const file = h('input', { type: 'file', accept: '.csv,text/csv', hidden: true });
   const importOut = h('div');
   file.addEventListener('change', async () => {
@@ -1479,9 +1469,6 @@ async function openSettings() {
       r.new_exercises.length ? h('p', { class: 'hint' }, `New exercises added: ${r.new_exercises.join(', ')}. Check their muscle groups in Exercises.`) : null,
       h('p', { class: 'hint' }, 'Tip: open a past workout in History and use "Save as routine" to rebuild your Hevy routines.')));
   });
-  const dn = h('input', { type: 'text', value: state.me.display_name, maxlength: 30 });
-  const un = h('input', { type: 'text', value: state.me.username, maxlength: 24, autocapitalize: 'none' });
-  const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Leave empty to keep it' });
   const peopleBox = h('div', { class: 'stack' });
   const drawPeople = async () => {
     const d = await run(() => api('/api/admin/users'));
@@ -1507,82 +1494,71 @@ async function openSettings() {
       h('button', { class: 'secondary', onclick: async () => { if (await run(() => api('/api/admin/invites', { method: 'POST' }))) drawPeople(); } }, '+ Make an invite link'),
       h('p', { class: 'hint' }, 'Mates need to be on your Tailscale to open the link (share your machine with them from the Tailscale admin console). They get their own login and history. Their body log and photos are private to them, like yours.'));
   };
-  if (st.is_admin) drawPeople();
-  openSheet('Settings',
-    h('div', { class: 'section-title' }, 'You'),
-    h('div', { class: 'grid2' }, field('Name mates see', dn), field('Username', un)),
-    st.is_admin ? h('p', { class: 'hint' }, 'You log in with your Yotei password; the username box can stay empty.') : field('New password', pw),
-    h('button', { class: 'primary', onclick: async () => {
-      const r = await run(() => api('/api/me', { method: 'PUT', body: { display_name: dn.value, username: un.value, ...(pw.value ? { password: pw.value } : {}) } }), 'Saved.');
-      if (r) { state.me = r; pw.value = ''; }
-    } }, 'Save'),
-    st.is_admin ? [h('div', { class: 'section-title' }, 'People'), peopleBox] : null,
-    h('div', { class: 'section-title' }, 'Bring in Hevy history'),
-    h('p', { class: 'hint' }, 'In Hevy: Profile › Settings › Export & Import Data › Export Workouts. Save the file, then pick it here. Running it again only adds new workouts.'),
-    h('button', { class: 'primary', onclick: () => file.click() }, 'Choose Hevy CSV'), file, importOut,
-    h('div', { class: 'section-title' }, 'Gym'),
-    h('div', { class: 'grid2' }, field('Bar weight (kg)', bar), field('Default rest (seconds)', rest)),
-    field('Plates you have (kg, comma separated)', plates),
-    st.is_admin ? h('div', { class: 'section-title' }, 'Links') : null,
-    !st.is_admin ? null : h('p', { class: 'hint' }, st.yotei_linked ? '✓ Linked to Yotei: finishing a workout ticks that day\'s gym session.' : 'Not linked to Yotei yet. Running Kintore\'s setup on the server links them.'),
-    st.is_admin ? field('Yotei address', yotei) : null, st.is_admin ? field('Hub address', hub) : null,
-    h('button', { class: 'primary', onclick: async () => {
-      const r = await run(() => api('/api/settings', { method: 'PUT', body: { bar_kg: bar.value, plates: plates.value, default_rest: rest.value, yotei_url: yotei.value, hub_url: hub.value } }), 'Settings saved.');
-      if (r) { state.settings = r; setHubLink(); }
-    } }, 'Save settings'),
-    h('div', { class: 'section-title' }, 'Appearance'), field('Theme', theme),
-    h('div', { class: 'section-title' }, 'Your data'),
-    h('a', { class: 'secondary', href: '/api/export.csv', style: 'display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--ink)' }, 'Download everything (Hevy-style CSV)'),
-    h('button', { class: 'secondary', onclick: async () => {
-      await api('/api/logout', { method: 'POST' });
-      try { for (const k of await caches.keys()) if (k.endsWith('-data')) await caches.delete(k); } catch { /* */ }
-      location.href = '/login';
-    } }, 'Log out'),
-    st.is_admin ? updateSection(st) : h('p', { class: 'hint' }, `Version ${st.version || 'unknown'}.`));
+  const youPage = () => {
+    const dn = h('input', { type: 'text', value: state.me.display_name, maxlength: 30 });
+    const un = h('input', { type: 'text', value: state.me.username, maxlength: 24, autocapitalize: 'none' });
+    const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Leave empty to keep it' });
+    return [h('div', { class: 'grid2' }, field('Name mates see', dn), field('Username', un)),
+      st.is_admin ? h('p', { class: 'hint' }, 'You log in with your Yotei password; the username box can stay empty.') : field('New password', pw),
+      h('button', { class: 'primary', onclick: async () => {
+        const r = await run(() => api('/api/me', { method: 'PUT', body: { display_name: dn.value, username: un.value, ...(pw.value ? { password: pw.value } : {}) } }), 'Saved.');
+        if (r) { state.me = r; pw.value = ''; }
+      } }, 'Save')];
+  };
+  const gymPage = () => {
+    const bar = h('input', { type: 'number', inputmode: 'decimal', step: '0.5', value: st.bar_kg });
+    const plates = h('input', { type: 'text', value: st.plates });
+    const rest = h('input', { type: 'number', inputmode: 'numeric', value: st.default_rest });
+    return [h('div', { class: 'grid2' }, field('Bar weight (kg)', bar), field('Default rest (seconds)', rest)),
+      field('Plates you have (kg, comma separated)', plates),
+      h('button', { class: 'primary', onclick: async () => {
+        const r = await run(() => api('/api/settings', { method: 'PUT', body: { bar_kg: bar.value, plates: plates.value, default_rest: rest.value } }), 'Saved.');
+        if (r) state.settings = Object.assign(st, r);
+      } }, 'Save')];
+  };
+  const yoteiPage = () => {
+    const yotei = h('input', { type: 'url', value: st.yotei_url, placeholder: `http://${location.hostname}:5050` });
+    return [h('p', { class: 'hint' }, st.yotei_linked ? '✓ Linked: finishing a workout ticks that day\'s gym session in Yotei.' : 'Not linked yet. Running Kintore\'s setup on the server links them.'),
+      field('Yotei address', yotei),
+      h('button', { class: 'primary', onclick: async () => {
+        const r = await run(() => api('/api/settings', { method: 'PUT', body: { yotei_url: yotei.value } }), 'Saved.');
+        if (r) state.settings = Object.assign(st, r);
+      } }, 'Save')];
+  };
+  openSheet('Settings', Suite.settings([
+    'You',
+    { id: 'you', title: 'You', icon: 'you', summary: `${state.me.display_name} · @${state.me.username}`, body: youPage },
+    { id: 'gym', title: 'Gym', icon: 'gym', summary: `${st.bar_kg} kg bar · ${st.default_rest}s rest`, body: gymPage },
+    'Mates and data',
+    st.is_admin ? { id: 'people', title: 'People', icon: 'people', summary: 'Invite mates and manage logins', body: () => { drawPeople(); return peopleBox; } } : null,
+    { id: 'data', title: 'Hevy and your data', icon: 'data', summary: 'Bring in Hevy history, download everything',
+      body: () => [h('div', { class: 'section-title' }, 'Bring in Hevy history'),
+        h('p', { class: 'hint' }, 'In Hevy: Profile › Settings › Export & Import Data › Export Workouts. Save the file, then pick it here. Running it again only adds new workouts.'),
+        h('button', { class: 'primary', onclick: () => file.click() }, 'Choose Hevy CSV'), file, importOut,
+        h('div', { class: 'section-title' }, 'Download'),
+        h('a', { class: 'secondary', href: '/api/export.csv', style: 'display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--ink)' }, 'Download everything (Hevy-style CSV)')] },
+    'App',
+    st.is_admin ? { id: 'yotei', title: 'Yotei link', icon: 'link', summary: st.yotei_linked ? 'Linked: workouts tick your gym sessions' : 'Not linked yet', body: yoteiPage } : null,
+    Suite.appearance(),
+    st.is_admin ? Suite.update({ what: 'Kintore' }) : null,
+  ], {
+    footer: Suite.footer({
+      version: st.version, credits: 'Exercise pictures: free-exercise-db (public domain).',
+      onLogout: async () => {
+        await api('/api/logout', { method: 'POST' });
+        try { for (const k of await caches.keys()) if (k.endsWith('-data')) await caches.delete(k); } catch { /* */ }
+        location.href = '/login';
+      },
+    }),
+  }));
 }
 document.getElementById('settings-btn').addEventListener('click', openSettings);
 
 // Owner only: update the server (Kintore, Yotei, the hub and Sekai) and reload when the new version is running.
-function updateSection(st) {
-  const log = h('pre', { class: 'update-log', hidden: true });
-  const status = h('p', { class: 'hint' }, `Running ${st.version || 'unknown'}. The server also updates itself every night at 04:00.`);
-  const btn = h('button', { class: 'primary', onclick: async () => {
-    let before;
-    try { before = (await api('/api/version')).commit; } catch (e) { toast(e.message); return; }
-    try { await api('/api/update', { method: 'POST' }); } catch (e) { toast(e.message); return; }
-    btn.disabled = true; btn.textContent = 'Updating…';
-    status.textContent = 'Getting the latest versions. Kintore restarts if there is something new; this page reloads by itself.';
-    log.hidden = false;
-    const started = Date.now();
-    const poll = async () => {
-      let v = null;
-      try { v = await api('/api/version'); } catch { /* restarting */ }
-      if (v) {
-        fill(log, v.log.join('\n'));
-        if (v.commit && v.commit !== before) {
-          status.textContent = `Updated to ${v.commit}: ${v.message}. Reloading…`;
-          try { for (const k of await caches.keys()) if (!k.endsWith('-data')) await caches.delete(k); } catch { /* */ }
-          setTimeout(() => location.reload(), 1200);
-          return;
-        }
-        const lastStart = v.log.map((l) => l.startsWith('=== Update started')).lastIndexOf(true);
-        const finished = lastStart >= 0 && v.log.slice(lastStart).some((l) => l.startsWith('=== Done'));
-        if (finished && Date.now() - started > 6000) {
-          status.textContent = 'All done. Everything was already up to date, or see the log below.';
-          btn.disabled = false; btn.textContent = 'Update now';
-          return;
-        }
-      }
-      if (Date.now() - started > 4 * 60000) { status.textContent = 'Still going. Check back in a few minutes.'; btn.disabled = false; btn.textContent = 'Update now'; return; }
-      setTimeout(poll, 3000);
-    };
-    setTimeout(poll, 3000);
-  } }, 'Update now');
-  return [h('div', { class: 'section-title' }, 'Update'), status, btn, log];
-}
 
-function setHubLink() {
-  document.getElementById('hub-link').href = state.settings.hub_url || `http://${location.hostname}:8000`;
+// Top right: the apps menu (every app for the owner; Kintore and their own Sekai for a mate).
+function drawApps() {
+  document.getElementById('apps-spot').replaceChildren(Suite.appsButton(() => ({ current: 'kintore', owner: !!(state.me && state.me.is_admin), sekai: state.me && state.me.sekai_url })));
 }
 
 // ---------- Start up ----------
@@ -1611,7 +1587,8 @@ async function boot() {
     state.draft = local && (!srv || (local.saved_at || 0) >= (srv.saved_at || 0)) ? local : srv;
     if (state.draft && srv !== state.draft) persist(true);
   } catch (e) { toast(e.message); }
-  setHubLink();
+  Suite.theme.adopt('kintore:theme');
+  drawApps();
   setTab('train');
 }
 boot();
