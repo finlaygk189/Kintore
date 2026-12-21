@@ -187,6 +187,7 @@ function setTab(tab) {
 for (const b of document.querySelectorAll('.tabbar button')) b.addEventListener('click', () => setTab(b.dataset.tab));
 
 function render() {
+  view.dataset.tab = state.tab === 'train' && state.draft ? 'logger' : state.tab;  // big screens lay each tab out differently
   if (state.tab === 'train') return state.draft ? renderLogger() : renderTrain();
   if (state.tab === 'history') return renderHistory();
   if (state.tab === 'social') return renderSocial();
@@ -240,6 +241,7 @@ async function renderTrain() {
   const nxt = nextRoutine();
   const thisWeek = st.weeks[st.weeks.length - 1];
   const parts = [];
+  const side = [];  // the muscle map: beside everything else on big screens
   if (nxt) {
     parts.push(h('div', { class: 'next-card' },
       h('div', { class: 'k' }, new URLSearchParams(location.search).get('start') ? 'From Yotei' : 'Up next'),
@@ -258,25 +260,28 @@ async function renderTrain() {
       h('div', { class: 'small muted', style: 'margin-bottom:4px' }, 'Workouts a week, last 12 weeks'),
       barChart(st.weeks.map((w) => w.workouts), st.weeks.map((w, i) => (i % 3 === 0 ? `${+w.week.slice(8)} ${MONTHS[+w.week.slice(5, 7) - 1]}` : '')), { showValues: true, label: 'Workouts per week' })));
 
-  parts.push(h('div', { class: 'section-title' }, 'Muscles trained, last 7 days'), heatmap(st.muscles_7d));
+  side.push(h('div', { class: 'section-title' }, 'Muscles trained, last 7 days'), heatmap(st.muscles_7d));
   const year = new Date().getFullYear();
   if (st.total_workouts) {
     parts.push(h('button', { class: 'secondary', style: 'margin-top:10px', onclick: () => showRecap(new Date().getMonth() < 1 ? year - 1 : year, st.first_year) },
       `Your ${new Date().getMonth() < 1 ? year - 1 : year} in Kintore`));
   }
-  parts.push(h('div', { class: 'row between', style: 'margin:22px 2px 8px' },
+  const routines = [];
+  routines.push(h('div', { class: 'row between', style: 'margin:22px 2px 8px' },
     h('div', { class: 'section-title', style: 'margin:0' }, 'Routines'),
     h('button', { class: 'link', onclick: () => editRoutine(null) }, '+ New routine')));
-  if (!state.routines.length) parts.push(h('p', { class: 'empty' }, 'No routines yet.'));
+  if (!state.routines.length) routines.push(h('p', { class: 'empty' }, 'No routines yet.'));
+  const list = h('div', { class: 'routine-list' });
+  routines.push(list);
   for (const r of state.routines) {
-    parts.push(h('div', { class: 'routine', style: 'margin-bottom:8px' },
+    list.append(h('div', { class: 'routine' },
       h('div', { class: 'row between' }, h('h3', {}, r.name), r.last_done ? h('span', { class: 'small muted' }, niceDate(r.last_done)) : null),
       h('p', {}, r.exercises.map((e) => `${e.sets} × ${e.name.replace(/ \(.*\)/, '')}`).join(', ') || 'Empty'),
       h('div', { class: 'actions' },
         h('button', { class: 'primary', onclick: () => startRoutine(r) }, 'Start'),
         h('button', { class: 'icon-btn', 'aria-label': `Edit ${r.name}`, onclick: () => editRoutine(r) }, icon(ICONS.edit)))));
   }
-  fill(view, ...parts);
+  fill(view, h('div', { class: 'train-grid' }, h('div', { class: 'train-main' }, ...parts), h('div', { class: 'train-side' }, ...side)), ...routines);
 }
 
 async function startRoutine(r) {

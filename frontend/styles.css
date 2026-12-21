@@ -313,3 +313,22 @@ dialog.sheet::backdrop { background: rgba(0,0,0,0.45); }
 .cal-n { position: absolute; top: 2px; right: 4px; font-size: 9px; font-weight: 800; }
 
 .update-log { background: var(--soft); border-radius: 12px; padding: 10px; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; margin: 0; }
+
+/* Training page pieces (one column on phones) */
+.routine-list { display: grid; gap: 8px; }
+
+/* Big screens: use the width, a layout per tab */
+@media (min-width: 1400px) {
+  .wrap { max-width: 1360px; padding-left: 32px; padding-right: 32px; }
+  #view[data-tab="logger"], #view[data-tab="exercises"], #view[data-tab="body"] { max-width: 860px; margin: 0 auto; }
+  .train-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+  .train-side .heat { max-width: 560px; margin: 0 auto; }
+  .routine-list { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); align-items: stretch; }
+  #view[data-tab="history"], #view[data-tab="social"] { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 10px 12px; align-items: start; }
+  #view[data-tab="history"] > :not(.workout), #view[data-tab="social"] > :not(.post) { grid-column: 1 / -1; }
+  #view[data-tab="history"] > .workout, #view[data-tab="social"] > .post { margin: 0 !important; }
+}
+@media (min-width: 2200px) {
+  .wrap { max-width: 1900px; }
+  .train-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; }
+}
