@@ -60,6 +60,9 @@ def _secret_key():
 
 app.secret_key = _secret_key()
 app.permanent_session_lifetime = timedelta(days=365)
+# Each app on the server keeps its login in its own cookie: cookies ignore the port, so with the default
+# name ("session") logging into one app logged you out of the others.
+app.config["SESSION_COOKIE_NAME"] = "kintore_session"
 
 
 def now_local():
@@ -191,7 +194,7 @@ def sekai_link(u):
     made with `sekai-friend add <name>` under their username or first name."""
     host = request.host.rsplit(":", 1)[0] if not request.host.startswith("[") else request.host.split("]")[0] + "]"
     if u["id"] == 1:
-        return f"http://{host}/"
+        return f"{'https' if host.endswith('.ts.net') else 'http'}://{host}/"  # your Sekai: https on the Tailscale name
     first = (u.get("display_name") or "").split(" ")[0].lower()
     for name in dict.fromkeys(n for n in (u["username"], first) if n):
         try:
