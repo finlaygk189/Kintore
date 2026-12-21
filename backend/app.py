@@ -23,6 +23,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
 import db  # noqa: E402  (needs the .env loaded first)
+import suite_sso  # noqa: E402
 import hevy  # noqa: E402
 import seed  # noqa: E402
 
@@ -113,6 +114,13 @@ def _owner_password():
 @app.before_request
 def require_login():
     uid = session.get("uid")
+    if uid == 1 and suite_sso.revoked(session):
+        session.clear()  # "Sign out everywhere" was used
+        uid = None
+    if not uid and _owner_password() and suite_sso.owner_signed_in(request):  # already signed in to another of your apps
+        session.permanent = True
+        uid = session["uid"] = 1
+        suite_sso.stamp(session)
     if not uid and session.get("ok"):  # logged in before accounts existed: that was the owner
         uid = session["uid"] = 1
     if not _owner_password() and not uid:
@@ -133,6 +141,8 @@ def require_login():
 
 @app.get("/login")
 def login_page():
+    if session.get("uid") or (_owner_password() and suite_sso.owner_signed_in(request)):
+        return redirect("/")
     return app.send_static_file("login.html")
 
 
@@ -162,13 +172,18 @@ def login():
     session.clear()
     session.permanent = True
     session["uid"] = uid
+    if uid == 1:  # you: sign in to the other apps too
+        suite_sso.stamp(session)
+        return suite_sso.set_cookie(jsonify({"ok": True}))
     return jsonify({"ok": True})
 
 
 @app.post("/api/logout")
 def logout():
+    was_owner = session.get("uid") == 1
     session.clear()
-    return jsonify({"ok": True})
+    resp = jsonify({"ok": True})
+    return suite_sso.clear_cookie(resp) if was_owner else resp
 
 
 @app.get("/api/health")
