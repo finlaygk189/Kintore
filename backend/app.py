@@ -823,6 +823,33 @@ def _tell_yotei(w):
         return "failed"
 
 
+# Your gym plan from Yotei (owner only): times, clashes with shifts, and moving a session to Yotei's suggested time.
+# Kintore asks as you, with the shared sign-in cookie (suite_sso.py), so nothing else needs setting up.
+
+def _yotei(method, path, payload=None):
+    url = os.getenv("YOTEI_URL", "").rstrip("/")
+    if g.uid != 1 or not url:
+        return None, 404
+    try:
+        r = requests.request(method, f"{url}{path}", json=payload, timeout=8,
+                             cookies={suite_sso.COOKIE: suite_sso.make()})
+        return r.json(), r.status_code
+    except (requests.RequestException, ValueError):
+        return {"error": "Couldn't reach Yotei."}, 502
+
+
+@app.get("/api/yotei-plan")
+def yotei_plan():
+    data, code = _yotei("GET", "/api/gym/plan")
+    return (jsonify(data), code) if data is not None else (jsonify({"sessions": []}), 404)
+
+
+@app.post("/api/yotei-plan/move")
+def yotei_plan_move():
+    data, code = _yotei("POST", "/api/gym/move", {"key": body().get("key"), "date": body().get("date")})
+    return (jsonify(data), code) if data is not None else (jsonify({"error": "Yotei isn't linked."}), 404)
+
+
 @app.post("/api/workouts")
 def finish_workout():
     """Save the workout in progress. Only ticked sets are kept."""

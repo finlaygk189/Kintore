@@ -332,3 +332,9 @@ dialog.sheet::backdrop { background: rgba(0,0,0,0.45); }
   .wrap { max-width: 1900px; }
   .train-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; }
 }
+
+/* Gym plan from Yotei on the Train page */
+.yotei-plan { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.plan-clash { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 12px; background: var(--soft); }
+.plan-clash p { margin: 0; font-size: 14px; font-weight: 600; flex: 1 1 220px; }
+.plan-clash button { width: auto; padding: 0 14px; min-height: 40px; }

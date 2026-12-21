@@ -232,16 +232,18 @@ function barChart(values, labels, opts = {}) {
 }
 
 async function renderTrain() {
-  let st = null;
+  let st = null, plan = null;
   try {
-    [state.routines, st] = await Promise.all([api('/api/routines'), api('/api/stats')]);
+    [state.routines, st, plan] = await Promise.all([api('/api/routines'), api('/api/stats'), api('/api/yotei-plan').catch(() => null)]);
   } catch (e) { fill(view, h('p', { class: 'empty' }, e.message)); return; }
   if (state.tab !== 'train' || state.draft) return;
   if (state.routines.length) api(`/api/previous?ids=${routineIds()}`).catch(() => {});
   const nxt = nextRoutine();
   const thisWeek = st.weeks[st.weeks.length - 1];
   const parts = [];
-  const side = [];  // the muscle map: beside everything else on big screens
+  const side = [];
+  const yp = yoteiPlanCard(plan);
+  if (yp) parts.push(yp);  // the muscle map: beside everything else on big screens
   if (nxt) {
     parts.push(h('div', { class: 'next-card' },
       h('div', { class: 'k' }, new URLSearchParams(location.search).get('start') ? 'From Yotei' : 'Up next'),
@@ -282,6 +284,34 @@ async function renderTrain() {
         h('button', { class: 'icon-btn', 'aria-label': `Edit ${r.name}`, onclick: () => editRoutine(r) }, icon(ICONS.edit)))));
   }
   fill(view, h('div', { class: 'train-grid' }, h('div', { class: 'train-main' }, ...parts), h('div', { class: 'train-side' }, ...side)), ...routines);
+}
+
+// Your gym times from Yotei: the next session, and any that a shift now clashes with (with Yotei's free time to move to).
+function yoteiPlanCard(plan) {
+  if (!plan || !plan.sessions) return null;
+  const todayIso = localISO().slice(0, 10);
+  const nowHm = localISO().slice(11, 16);
+  const upcoming = plan.sessions.filter((x) => !x.done && (x.date > todayIso || x.end > nowHm));
+  if (!upcoming.length) return null;
+  const when = (x) => `${x.date === todayIso ? 'Today' : x.weekday} ${x.start}–${x.end}`;
+  const next = upcoming[0];
+  const clashes = upcoming.filter((x) => x.clashes.length);
+  const box = h('div', { class: 'card yotei-plan' },
+    h('div', { class: 'small muted' }, 'From Yotei'),
+    h('div', { class: 'row between' }, h('b', {}, `${next.title}`), h('span', { class: 'small muted' }, when(next))));
+  for (const c of clashes) {
+    const row = h('div', { class: 'plan-clash' },
+      h('p', {}, `${when(c)} clashes with ${c.clashes.join(', ')}.${c.suggest ? ` Free ${c.suggest.start}–${c.suggest.end} instead.` : ' No free time left that day.'}`));
+    if (c.suggest && c.movable) {
+      row.append(h('button', { class: 'secondary', onclick: async (e) => {
+        e.target.disabled = true;
+        try { const r = await api('/api/yotei-plan/move', { method: 'POST', body: { key: c.key, date: c.date } }); toast(`Moved in Yotei to ${r.moved.start}.`); render(); }
+        catch (err) { toast(err.message); e.target.disabled = false; }
+      } }, `Move to ${c.suggest.start}`));
+    }
+    box.append(row);
+  }
+  return box;
 }
 
 async function startRoutine(r) {
