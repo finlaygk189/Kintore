@@ -1110,6 +1110,32 @@ def stats():
                     "first_year": int(first[:4]) if first else None})
 
 
+# ---------- Today (for the hub's Today page, via Yotei) ----------
+
+@app.get("/api/today")
+def today_summary():
+    """Today's gym at a glance. ?plan=<Yotei's gym session title> finds the matching routine."""
+    conn = db.get_db()
+    today = now_local().date()
+    monday = today - timedelta(days=today.weekday())
+    done = [{"title": r["title"], "time": r["started_at"][11:16]} for r in conn.execute(
+        "SELECT title, started_at FROM workouts WHERE user_id = ? AND substr(started_at, 1, 10) = ? ORDER BY started_at",
+        (me(), today.isoformat()))]
+    week = conn.execute("SELECT COUNT(*) FROM workouts WHERE user_id = ? AND started_at >= ?",
+                        (me(), monday.isoformat())).fetchone()[0]
+    last = conn.execute("SELECT title, started_at FROM workouts WHERE user_id = ? ORDER BY started_at DESC LIMIT 1", (me(),)).fetchone()
+    plan = (request.args.get("plan") or "").strip().lower()
+    routine = None
+    if plan:
+        for r in _routines_of(conn, me()):
+            if r["name"].strip().lower() == plan or plan in r["name"].strip().lower():
+                routine = {"id": r["id"], "name": r["name"], "exercises": len(r.get("exercises") or [])}
+                break
+    return jsonify({"done_today": done, "week_workouts": week, "in_progress": bool(user_setting("draft")),
+                    "last": {"title": last["title"], "date": last["started_at"][:10]} if last else None,
+                    "routine": routine})
+
+
 # ---------- Calendar ----------
 
 @app.get("/api/calendar")
