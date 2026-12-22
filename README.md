@@ -4,7 +4,7 @@ A free, private gym tracker in the style of Hevy, with everything Hevy charges P
 
 - **Routines.** As many as you like, with target sets and reps. It starts with my four-day split (Chest & biceps, Legs, Back & triceps, Shoulders & core), and "Up next" follows on from the last one done.
 - **Logging.** Last time's numbers sit next to each set; tap them to copy them in. Empty boxes take last time's numbers when you tick a set. Sets can be warm-up, drop or failure. Exercises can be weight, bodyweight, assisted, timed or distance. Works on any device: the workout in progress is saved on the phone and on the server.
-- **Rest timer.** It starts when you tick a set, you can set it per exercise, and it has −15/+15 and skip. It beeps when rest is over, and it stays right even if the phone locks.
+- **Rest timer.** It starts when you tick a set, you can set it per exercise, and it has −15/+15 and skip. It beeps when rest is over, and it stays right even if the phone locks. Turn on Settings › Notifications and you also get a "Rest over" notification on a locked phone or in another app (on iPhone: open the https address, Add to Home Screen, and turn it on from the Home Screen app).
 - **Plate maths.** Shows what goes on each side of the bar, using the plates your gym has.
 - **Records.** Heaviest weight, estimated 1RM, best set, most reps, longest and farthest. You see them when you finish a workout, plus the best weight for each rep count.
 - **Graphs.** Unlimited history: 1RM, heaviest, volume and reps over 3 months, a year or all time. Also workouts a week and a week streak.

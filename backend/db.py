@@ -131,6 +131,22 @@ CREATE TABLE IF NOT EXISTS likes (
     PRIMARY KEY (workout_id, user_id)
 );
 
+-- Phones and browsers that asked for notifications (Web Push). One person can have several.
+CREATE TABLE IF NOT EXISTS push_subs (
+    endpoint TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- Each person's running rest timer: the server sends "rest over" at due (Unix time), even if the phone is locked.
+CREATE TABLE IF NOT EXISTS push_timers (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    due REAL NOT NULL,
+    name TEXT
+);
+
 CREATE TABLE IF NOT EXISTS comments (
     id INTEGER PRIMARY KEY,
     workout_id INTEGER NOT NULL REFERENCES workouts(id) ON DELETE CASCADE,

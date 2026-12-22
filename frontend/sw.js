@@ -2,7 +2,8 @@
 // The app's files come from the cache straight away and are refreshed in the background. Data (routines,
 // exercises, history) comes from the server when it answers within a few seconds, otherwise from the last
 // copy. Saving a workout while offline is handled in app.js, which queues it and sends it later.
-const VERSION = 'kintore-v3';
+// It also shows notifications the server pushes, such as "Rest over", even when the phone is locked.
+const VERSION = 'kintore-v4';
 const SHELL = ['/', '/app.js', '/styles.css', '/suite.js', '/suite.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/exercises/index.json'];
 
 self.addEventListener('install', (event) => {
@@ -66,4 +67,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   event.respondWith(staleWhileRevalidate(req));
+});
+
+// ---------- Notifications ----------
+
+self.addEventListener('push', (event) => {
+  let d = {};
+  try { d = event.data ? event.data.json() : {}; } catch { d = { body: event.data ? event.data.text() : '' }; }
+  event.waitUntil(self.registration.showNotification(d.title || 'Kintore', {
+    body: d.body || '', tag: d.tag || 'kintore', renotify: true,
+    icon: '/icon-192.png', badge: '/icon-192.png', vibrate: [200, 100, 200], data: { url: '/' },
+  }));
+});
+
+// Tapping it opens Kintore (or brings it to the front if it's already open).
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    for (const c of list) if ('focus' in c) return c.focus();
+    return self.clients.openWindow((event.notification.data && event.notification.data.url) || '/');
+  }));
 });

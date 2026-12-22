@@ -753,14 +753,14 @@ function timerState() { try { return JSON.parse(localStorage.getItem('kintore:ti
 function saveTimer2(t) { try { if (t) localStorage.setItem('kintore:timer', JSON.stringify(t)); else localStorage.removeItem('kintore:timer'); } catch { /* */ } }
 function startTimer(sec, name) {
   saveTimer2({ end: Date.now() + sec * 1000, total: sec, name });
-  scheduleBeep();
+  scheduleBeep(); syncPushTimer();
   drawTimer();
 }
-function stopTimer() { saveTimer2(null); cancelBeep(); drawTimer(); }
+function stopTimer() { const had = !!timerState(); saveTimer2(null); cancelBeep(); if (had) syncPushTimer(); drawTimer(); }
 function adjustTimer(by) {
   const t = timerState(); if (!t) return;
   t.end += by * 1000; t.total = Math.max(1, t.total + by);
-  saveTimer2(t); scheduleBeep(); drawTimer();
+  saveTimer2(t); scheduleBeep(); syncPushTimer(); drawTimer();
 }
 function cancelBeep() { if (beep) { try { beep.stop(); } catch { /* */ } beep = null; } }
 function scheduleBeep() {
@@ -808,6 +808,90 @@ function drawTimer() {
   };
   upd();
   timerTick = setInterval(upd, 250);
+}
+
+// ---------- Notifications ----------
+// With these on, the server sends "Rest over" to this phone when the rest timer ends, even if the phone is
+// locked or you're in another app (the beep only works while Kintore is open on screen).
+// iPhones only allow this for apps added to the Home Screen and opened from there, on the https address.
+
+function pushSupported() { return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext; }
+function pushOn() { try { return pushSupported() && Notification.permission === 'granted' && localStorage.getItem('kintore:push') === '1'; } catch { return false; } }
+function syncPushTimer() {
+  if (!pushOn()) return;
+  const t = timerState();
+  const left = t ? (t.end - Date.now()) / 1000 : 0;
+  (left > 0 ? api('/api/push/timer', { method: 'PUT', body: { in_sec: left, name: t.name || '' } })
+    : api('/api/push/timer', { method: 'DELETE' })).catch(() => {});  // no signal: the beep still works on screen
+}
+function keyBytes(b64) {
+  const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+async function pushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function turnPushOn() {
+  // Asked first, straight from the tap: iPhones only show the question in answer to a tap.
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error(perm === 'denied' ? 'Notifications are blocked for Kintore. Allow them in your phone\'s settings, then try again.' : 'Notifications weren\'t allowed.');
+  const { key } = await api('/api/push');
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  const want = keyBytes(key);
+  const have = sub && sub.options && sub.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+  if (sub && have && (have.length !== want.length || have.some((b, i) => b !== want[i]))) { await sub.unsubscribe(); sub = null; }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+  await api('/api/push/subscribe', { method: 'POST', body: sub.toJSON() });
+  try { localStorage.setItem('kintore:push', '1'); } catch { /* */ }
+  syncPushTimer();
+}
+async function turnPushOff() {
+  const sub = await pushSubscription().catch(() => null);
+  if (sub) {
+    await api('/api/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint } }).catch(() => {});
+    await sub.unsubscribe().catch(() => {});
+  }
+  await api('/api/push/timer', { method: 'DELETE' }).catch(() => {});
+  try { localStorage.removeItem('kintore:push'); } catch { /* */ }
+}
+// On opening the app, make sure the server still has this phone (the browser can change its push address).
+async function refreshPush() {
+  if (!pushOn()) return;
+  try { const sub = await pushSubscription(); if (sub) await api('/api/push/subscribe', { method: 'POST', body: sub.toJSON() }); } catch { /* try again next time */ }
+}
+function notifyPage() {
+  const box = h('div', { class: 'stack' });
+  const httpsUrl = `https://${location.hostname}:8445`;
+  const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const draw = async () => {
+    if (!pushSupported()) {
+      const steps = iphone
+        ? [window.isSecureContext ? null : h('li', {}, 'Open Kintore on the secure address: ', h('b', {}, httpsUrl)),
+          h('li', {}, 'Tap Share, then Add to Home Screen.'),
+          h('li', {}, 'Open Kintore from the Home Screen icon and come back here.')]
+        : [h('li', {}, 'Open Kintore on the secure address: ', h('b', {}, httpsUrl)), h('li', {}, 'Come back here and turn notifications on.')];
+      fill(box, h('p', {}, 'Notifications can\'t be turned on here yet.'), h('ol', { class: 'hint', style: 'padding-left:20px;margin:0' }, steps.filter(Boolean)),
+        h('p', { class: 'hint' }, iphone ? 'iPhones only let apps added to the Home Screen send notifications (iOS 16.4 or later).' : 'Browsers only allow notifications on secure (https) addresses.'));
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      fill(box, h('p', {}, 'Notifications are blocked for Kintore.'),
+        h('p', { class: 'hint' }, iphone ? 'Open your iPhone\'s Settings › Notifications › Kintore and turn on Allow Notifications, then come back here.' : 'Allow notifications for this site in your browser\'s settings, then come back here.'));
+      return;
+    }
+    const on = pushOn() && !!(await pushSubscription().catch(() => null));
+    fill(box,
+      h('p', {}, on ? '✓ On for this phone. When your rest is over you\'ll get a notification, even if the phone is locked.' : 'Get a notification when your rest is over, even if the phone is locked or you\'re in another app.'),
+      on ? h('button', { class: 'primary', onclick: async () => { await run(() => api('/api/push/test', { method: 'POST' }), 'Sent. It should arrive in a few seconds.'); } }, 'Send a test')
+        : h('button', { class: 'primary', onclick: async () => { await run(turnPushOn, 'Notifications on.'); draw(); } }, 'Turn on notifications'),
+      on ? h('button', { class: 'secondary', onclick: async () => { await run(turnPushOff, 'Notifications off.'); draw(); } }, 'Turn off') : null,
+      h('p', { class: 'hint' }, 'This is set per phone, so turn it on on each one you use. The rest timer still beeps while Kintore is open.'));
+  };
+  draw();
+  return box;
 }
 
 // ---------- Offline: workouts saved with no signal wait here and are sent later ----------
@@ -1582,6 +1666,7 @@ async function openSettings() {
     'You',
     { id: 'you', title: 'You', icon: 'you', summary: `${state.me.display_name} · @${state.me.username}`, body: youPage },
     { id: 'gym', title: 'Gym', icon: 'gym', summary: `${st.bar_kg} kg bar · ${st.default_rest}s rest`, body: gymPage },
+    { id: 'notify', title: 'Notifications', icon: 'bell', summary: () => (pushOn() ? 'Rest timer: on for this phone' : 'Rest timer: off'), body: notifyPage },
     'Mates and data',
     st.is_admin ? { id: 'people', title: 'People', icon: 'people', summary: 'Invite mates and manage logins', body: () => { drawPeople(); return peopleBox; } } : null,
     { id: 'data', title: 'Hevy and your data', icon: 'data', summary: 'Bring in Hevy history, download everything',
@@ -1625,6 +1710,7 @@ async function boot() {
     // The first time, the page loaded before the offline helper was running, so fetch the basics
     // again through it so they're saved for the gym.
     if (!navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', warmCache, { once: true });
+    refreshPush();
   }
   drawOffline();
   await syncOutbox();

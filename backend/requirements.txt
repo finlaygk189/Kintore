@@ -4,3 +4,4 @@ requests>=2.31
 tzdata>=2024.1
 Pillow>=10.0
 gunicorn>=22.0
+cryptography>=41

@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import subprocess
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -26,6 +27,7 @@ import db  # noqa: E402  (needs the .env loaded first)
 import suite_sso  # noqa: E402
 import hevy  # noqa: E402
 import seed  # noqa: E402
+import webpush  # noqa: E402
 
 LONDON = ZoneInfo("Europe/London")
 FRONTEND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend")
@@ -1504,6 +1506,137 @@ def put_settings():
             conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (k, v))
     conn.commit()
     return get_settings()
+
+
+# ---------- Notifications (Web Push) ----------
+# The rest timer tells the server when the rest ends; the server sends "rest over" to that person's phones then.
+# Sent from here rather than the page because a locked phone stops the page, but still gets push messages.
+
+def _vapid_pem(conn=None):
+    own = conn is None
+    conn = conn or db.connect()
+    row = conn.execute("SELECT value FROM settings WHERE key = 'vapid_private'").fetchone()
+    if row:
+        pem = row[0]
+    else:
+        pem = webpush.new_private_key_pem()
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('vapid_private', ?)", (pem,))
+        conn.commit()
+        pem = conn.execute("SELECT value FROM settings WHERE key = 'vapid_private'").fetchone()[0]
+    if own:
+        conn.close()
+    return pem
+
+
+def _push_to(conn, uid, data, ttl=120):
+    """Send to every phone the person has turned notifications on for. Returns how many it reached."""
+    pem = _vapid_pem(conn)
+    sent = 0
+    for sub in db.rows(conn.execute("SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = ?", (uid,))):
+        try:
+            status = webpush.send(pem, sub, data, ttl)
+        except Exception as e:  # noqa: BLE001  one phone failing shouldn't stop the rest
+            app.logger.warning("push failed: %s", e)
+            continue
+        if status in (404, 410):  # that phone unsubscribed or the app was removed
+            conn.execute("DELETE FROM push_subs WHERE endpoint = ?", (sub["endpoint"],))
+        elif status < 300:
+            sent += 1
+        else:
+            app.logger.warning("push refused (%s) for %s", status, sub["endpoint"][:40])
+    conn.commit()
+    return sent
+
+
+def _push_sender():
+    while True:
+        time.sleep(0.5)
+        try:
+            conn = db.connect()
+            now = time.time()
+            for t in db.rows(conn.execute("SELECT user_id, due, name FROM push_timers WHERE due <= ?", (now,))):
+                # Claim it first, so it's only ever sent once.
+                if conn.execute("DELETE FROM push_timers WHERE user_id = ? AND due = ?", (t["user_id"], t["due"])).rowcount != 1:
+                    continue
+                conn.commit()
+                if now - t["due"] > 60:
+                    continue  # the server was down when it was due; too late to be useful
+                _push_to(conn, t["user_id"], {"title": "Rest over", "body": f"Time for your next set: {t['name']}" if t["name"] else "Time for your next set.",
+                                              "tag": "kintore-rest"})
+            conn.close()
+        except Exception as e:  # noqa: BLE001  keep the sender alive whatever happens
+            app.logger.warning("push sender: %s", e)
+
+
+threading.Thread(target=_push_sender, name="push-sender", daemon=True).start()
+
+
+@app.get("/api/push")
+def push_info():
+    n = db.get_db().execute("SELECT COUNT(*) FROM push_subs WHERE user_id = ?", (me(),)).fetchone()[0]
+    return jsonify({"key": webpush.public_key(_vapid_pem(db.get_db())), "devices": n})
+
+
+@app.post("/api/push/subscribe")
+def push_subscribe():
+    d = body()
+    endpoint = str(d.get("endpoint") or "")
+    keys = d.get("keys") or {}
+    p256dh, auth = str(keys.get("p256dh") or ""), str(keys.get("auth") or "")
+    if not webpush.allowed_endpoint(endpoint) or not p256dh or not auth:
+        return bad("That browser's notification details didn't look right.")
+    try:
+        if len(webpush.unb64(p256dh)) != 65 or len(webpush.unb64(auth)) != 16:
+            raise ValueError
+    except ValueError:
+        return bad("That browser's notification details didn't look right.")
+    conn = db.get_db()
+    conn.execute("INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?) "
+                 "ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth",
+                 (endpoint, me(), p256dh, auth, now_local().isoformat(timespec="seconds")))
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe():
+    conn = db.get_db()
+    conn.execute("DELETE FROM push_subs WHERE endpoint = ? AND user_id = ?", (str(body().get("endpoint") or ""), me()))
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/push/test")
+def push_test():
+    n = _push_to(db.get_db(), me(), {"title": "Kintore", "body": "Notifications are working. You'll get one when your rest is over.", "tag": "kintore-test"})
+    if not n:
+        return bad("Couldn't reach this phone. Try turning notifications off and on again.")
+    return jsonify({"sent": n})
+
+
+@app.put("/api/push/timer")
+def push_timer_set():
+    d = body()
+    try:
+        secs = float(d.get("in_sec"))
+    except (TypeError, ValueError):
+        return bad("in_sec should be a number of seconds.")
+    if not 0 < secs <= 3600:
+        return push_timer_clear()
+    conn = db.get_db()
+    conn.execute("INSERT INTO push_timers (user_id, due, name) VALUES (?, ?, ?) "
+                 "ON CONFLICT(user_id) DO UPDATE SET due = excluded.due, name = excluded.name",
+                 (me(), time.time() + secs, str(d.get("name") or "")[:80]))
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/push/timer")
+def push_timer_clear():
+    conn = db.get_db()
+    conn.execute("DELETE FROM push_timers WHERE user_id = ?", (me(),))
+    conn.commit()
+    return jsonify({"ok": True})
 
 
 # ---------- Updating (owner only) ----------
