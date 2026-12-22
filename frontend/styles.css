@@ -114,9 +114,11 @@ h1 { margin: 2px 0 0; font-size: 26px; font-weight: 800; letter-spacing: -0.02em
 .stat .v { font-size: 20px; font-weight: 800; }
 
 /* Workout logger */
-.live-head { position: sticky; top: calc(70px + env(safe-area-inset-top)); z-index: 4; background: var(--bg); margin: -6px -16px 10px; padding: 6px 16px 10px; display: grid; grid-template-columns: repeat(3, 1fr) auto; gap: 8px; align-items: center; }
+.live-head { position: sticky; top: calc(70px + env(safe-area-inset-top)); z-index: 4; background: var(--bg); margin: -6px -16px 10px; padding: 6px 16px 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto auto; gap: 8px; align-items: center; }
 .live-head .m .k { font-size: 11px; font-weight: 600; color: var(--muted); }
 .live-head .m .v { font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.live-body { display: flex; gap: 2px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.live-body svg { width: 21px; height: 42px; display: block; }
 .live-head .finish { min-height: 42px; padding: 0 18px; width: auto; font-size: 14px; }
 .title-input { border: none; background: none; font-size: 20px; font-weight: 800; padding: 4px 0; width: 100%; margin-bottom: 4px; }
 .title-input:focus { outline: 2px solid var(--accent); border-radius: 8px; }

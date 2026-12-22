@@ -534,7 +534,11 @@ function renderLogger() {
   const clock = h('div', { class: 'v' }, '0:00');
   const volEl = h('div', { class: 'v' }, '0 kg');
   const setsEl = h('div', { class: 'v' }, '0');
-  const updateTotals = () => { const t = liveTotals(d); volEl.textContent = `${t.vol.toLocaleString()} kg`; setsEl.textContent = String(t.sets); };
+  const bodyBtn = h('button', { class: 'live-body', type: 'button', 'aria-label': 'Muscles worked this workout', onclick: () => showSessionMuscles(d) });
+  const updateTotals = () => {
+    const t = liveTotals(d); volEl.textContent = `${t.vol.toLocaleString()} kg`; setsEl.textContent = String(t.sets);
+    fill(bodyBtn, miniBody(sessionMuscles(d)));
+  };
   const tickClock = () => {
     const start = new Date(d.started_at);
     clock.textContent = d.editing_id ? mins(d.duration_min || 0) : dur(Math.max(0, (Date.now() - start) / 1000));
@@ -547,6 +551,7 @@ function renderLogger() {
     h('div', { class: 'm' }, h('div', { class: 'k' }, 'Time'), clock),
     h('div', { class: 'm' }, h('div', { class: 'k' }, 'Volume'), volEl),
     h('div', { class: 'm' }, h('div', { class: 'k' }, 'Sets'), setsEl),
+    bodyBtn,
     h('button', { class: 'primary finish', onclick: () => finishWorkout() }, d.editing_id ? 'Save' : 'Finish'));
 
   const cards = d.exercises.map((e, ei) => exerciseCard(e, ei, updateTotals));
@@ -1530,6 +1535,30 @@ function heatmap(rows) {
     h('div', { class: 'heat' }, figure(BODY_FRONT, sets, 'Front'), figure(BODY_BACK, sets, 'Back')),
     h('div', { class: 'heat-key' }, 'Sets:', ...[[1, '1-3'], [5, '4-7'], [9, '8-12'], [14, '13+']].map(([n, l]) => [h('span', { class: 'sw', style: `background:${heatColour(n)}` }), l])),
     h('p', { class: 'hint', style: 'text-align:center;margin-top:6px' }, top || 'Nothing trained in the last 7 days.'));
+}
+
+// The little figure at the top of a workout: what you've trained so far this session (ticked sets, not warm-ups).
+function sessionMuscles(d) {
+  const sets = {};
+  for (const e of d.exercises) for (const x of e.sets) if (x.done && x.set_type !== 'warmup' && e.muscle) sets[e.muscle] = (sets[e.muscle] || 0) + 1;
+  return sets;
+}
+function miniBody(sets) {
+  const one = (map) => {
+    const svg = s('svg', { viewBox: '14 14 92 184', 'aria-hidden': 'true' });
+    svg.append(s('circle', { cx: 60, cy: 30, r: 12, fill: 'var(--soft)' }), s('rect', { x: 52, y: 40, width: 16, height: 8, fill: 'var(--soft)' }));
+    for (const [muscle, paths] of Object.entries(map)) for (const d of paths) svg.append(s('path', { d, fill: heatColour(sets[muscle] || 0), stroke: 'var(--bg)', 'stroke-width': 1.5 }));
+    return svg;
+  };
+  return [one(BODY_FRONT), one(BODY_BACK)];
+}
+function showSessionMuscles(d) {
+  const sets = sessionMuscles(d);
+  const rows = Object.entries(sets).sort((a, b) => b[1] - a[1]).map(([muscle, n]) => ({ muscle, sets: n }));
+  const card = heatmap(rows);
+  const hint = card.querySelector('p.hint');
+  if (hint) hint.textContent = rows.length ? rows.map((r) => `${r.muscle} ${r.sets}`).join(' · ') : 'Tick a set and the muscles it works light up here.';
+  openSheet('This workout', card, h('p', { class: 'hint' }, 'Working sets you\'ve ticked so far. Warm-ups don\'t count.'));
 }
 
 // ---------- Yearly recap ----------
