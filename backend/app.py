@@ -104,7 +104,7 @@ def server_setting(key):
 # ---------- Logging in ----------
 # The owner (user 1) uses the password in .env, typed on its own. Everyone else types their username too.
 
-PUBLIC_API = {"/api/login", "/api/health", "/api/join", "/api/invite-check"}
+PUBLIC_API = {"/api/login", "/api/health", "/api/join", "/api/invite-check", "/api/reset", "/api/reset-check"}
 
 
 def _owner_password():
@@ -149,6 +149,11 @@ def login_page():
 @app.get("/join")
 def join_page():
     return app.send_static_file("join.html")
+
+
+@app.get("/reset")
+def reset_page():
+    return app.send_static_file("reset.html")
 
 
 @app.post("/api/login")
@@ -294,9 +299,73 @@ def admin_users():
     users = db.rows(conn.execute(
         "SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at, COUNT(w.id) AS workouts "
         "FROM users u LEFT JOIN workouts w ON w.user_id = u.id GROUP BY u.id ORDER BY u.id"))
-    invites = db.rows(conn.execute("SELECT code, expires_at FROM invites WHERE used_by IS NULL AND expires_at > ? ORDER BY created_at DESC",
-                                   (now_local().isoformat(timespec="minutes"),)))
-    return jsonify({"users": users, "invites": invites})
+    now = now_local().isoformat(timespec="minutes")
+    invites = db.rows(conn.execute("SELECT code, expires_at FROM invites WHERE used_by IS NULL AND expires_at > ? ORDER BY created_at DESC", (now,)))
+    resets = db.rows(conn.execute("SELECT code, user_id, expires_at FROM password_resets WHERE expires_at > ? ORDER BY created_at DESC", (now,)))
+    return jsonify({"users": users, "invites": invites, "resets": resets})
+
+
+@app.post("/api/admin/users/<int:uid>/reset")
+def make_reset(uid):
+    """A one-time link (48 hours) for a mate who forgot their login: it shows their username and lets them pick a new password."""
+    if not is_admin():
+        return bad("Only the server's owner can do this.", 403)
+    if uid == 1:
+        return bad("Your password is the one in the server's .env file (shared with Yotei).")
+    conn = db.get_db()
+    if not conn.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone():
+        return bad("That person isn't on Kintore any more.", 404)
+    conn.execute("DELETE FROM password_resets WHERE user_id = ?", (uid,))  # only the newest link works
+    code, now = secrets.token_urlsafe(16), now_local()
+    expires = (now + timedelta(hours=48)).isoformat(timespec="minutes")
+    conn.execute("INSERT INTO password_resets (code, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                 (code, uid, now.isoformat(timespec="minutes"), expires))
+    conn.commit()
+    return jsonify({"code": code, "expires_at": expires}), 201
+
+
+@app.delete("/api/admin/resets/<code>")
+def cancel_reset(code):
+    if not is_admin():
+        return bad("Only the server's owner can do this.", 403)
+    conn = db.get_db()
+    conn.execute("DELETE FROM password_resets WHERE code = ?", (code,))
+    conn.commit()
+    return "", 204
+
+
+def _valid_reset(conn, code):
+    return conn.execute("SELECT r.code, u.id, u.username, u.display_name FROM password_resets r JOIN users u ON u.id = r.user_id "
+                        "WHERE r.code = ? AND r.expires_at > ? AND u.id != 1",
+                        (code or "", now_local().isoformat(timespec="minutes"))).fetchone()
+
+
+@app.get("/api/reset-check")
+def reset_check():
+    row = _valid_reset(db.get_db(), request.args.get("code"))
+    if not row:
+        time.sleep(0.6)
+        return jsonify({"ok": False})
+    return jsonify({"ok": True, "username": row["username"], "display_name": row["display_name"]})
+
+
+@app.post("/api/reset")
+def reset_password():
+    data = body()
+    conn = db.get_db()
+    row = _valid_reset(conn, data.get("code"))
+    if not row:
+        time.sleep(0.6)
+        return bad("This link has expired or been used. Ask for a new one.", 400)
+    if len(str(data.get("password") or "")) < 8:
+        return bad("Passwords need at least 8 characters.")
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(data["password"]), row["id"]))
+    conn.execute("DELETE FROM password_resets WHERE user_id = ?", (row["id"],))
+    conn.commit()
+    session.clear()
+    session.permanent = True
+    session["uid"] = row["id"]
+    return jsonify({"ok": True})
 
 
 @app.delete("/api/admin/invites/<code>")

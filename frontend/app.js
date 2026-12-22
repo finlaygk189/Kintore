@@ -1510,11 +1510,29 @@ async function openSettings() {
     if (!d) return;
     const base = location.origin;
     fill(peopleBox,
-      d.users.map((u) => h('div', { class: 'measure-row' }, h('span', {}, h('b', {}, u.display_name), h('span', { class: 'muted' }, ` @${u.username} · ${u.workouts} workouts`)),
-        u.is_admin ? h('span', { class: 'muted small' }, 'you') : h('button', { class: 'link', style: 'color:var(--danger);padding:0;min-height:0', onclick: async () => {
-          if (!confirm(`Remove ${u.display_name}? Their workouts, routines, body log and photos are deleted for good.`)) return;
-          if (await run(() => api(`/api/admin/users/${u.id}`, { method: 'DELETE' }), 'Removed.') !== undefined) drawPeople();
-        } }, 'Remove'))),
+      d.users.map((u) => {
+        const reset = (d.resets || []).find((r) => r.user_id === u.id);
+        const row = h('div', { class: 'measure-row' }, h('span', {}, h('b', {}, u.display_name), h('span', { class: 'muted' }, ` @${u.username} · ${u.workouts} workouts`)),
+          u.is_admin ? h('span', { class: 'muted small' }, 'you') : h('span', { style: 'display:flex;gap:14px' },
+            h('button', { class: 'link', style: 'padding:0;min-height:0', title: 'For when they forget their username or password', onclick: async () => {
+              if (await run(() => api(`/api/admin/users/${u.id}/reset`, { method: 'POST' }))) drawPeople();
+            } }, reset ? 'New link' : 'New password link'),
+            h('button', { class: 'link', style: 'color:var(--danger);padding:0;min-height:0', onclick: async () => {
+              if (!confirm(`Remove ${u.display_name}? Their workouts, routines, body log and photos are deleted for good.`)) return;
+              if (await run(() => api(`/api/admin/users/${u.id}`, { method: 'DELETE' }), 'Removed.') !== undefined) drawPeople();
+            } }, 'Remove')));
+        if (!reset) return row;
+        const link = `${base}/reset?code=${reset.code}`;
+        const box = h('input', { type: 'text', readonly: true, value: link, 'aria-label': `New password link for ${u.display_name}` });
+        return h('div', { class: 'stack', style: 'gap:4px' }, row,
+          h('div', { class: 'small muted' }, `Send this to ${u.display_name}. It shows their username and lets them pick a new password. Works once, until ${niceDate(reset.expires_at.slice(0, 10))}:`),
+          h('div', { class: 'copy-box' }, box,
+            h('button', { class: 'primary', onclick: async () => {
+              if (navigator.share) { try { await navigator.share({ title: 'Your Kintore login', url: link }); return; } catch { /* fall back to copying */ } }
+              if (await copyText(link)) toast('Link copied.'); else { box.select(); toast('Press and hold the link to copy it.'); }
+            } }, navigator.share ? 'Share' : 'Copy'),
+            h('button', { class: 'secondary', 'aria-label': 'Cancel this link', onclick: async () => { await run(() => api(`/api/admin/resets/${reset.code}`, { method: 'DELETE' })); drawPeople(); } }, '✕')));
+      }),
       d.invites.map((i) => {
         const link = `${base}/join?code=${i.code}`;
         const box = h('input', { type: 'text', readonly: true, value: link, 'aria-label': 'Invite link' });

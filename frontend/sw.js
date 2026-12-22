@@ -2,7 +2,7 @@
 // The app's files come from the cache straight away and are refreshed in the background. Data (routines,
 // exercises, history) comes from the server when it answers within a few seconds, otherwise from the last
 // copy. Saving a workout while offline is handled in app.js, which queues it and sends it later.
-const VERSION = 'kintore-v2';
+const VERSION = 'kintore-v3';
 const SHELL = ['/', '/app.js', '/styles.css', '/suite.js', '/suite.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/exercises/index.json'];
 
 self.addEventListener('install', (event) => {
@@ -42,7 +42,7 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/api/photos/') || url.pathname === '/api/export.csv') return;  // private, large or one-off
+  if (url.pathname.startsWith('/api/photos/') || url.pathname === '/api/export.csv' || url.pathname === '/api/reset-check') return;  // private, large or one-off
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(networkFirst(req, `${VERSION}-data`, 5000));
     return;
